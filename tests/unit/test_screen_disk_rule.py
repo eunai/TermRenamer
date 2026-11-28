@@ -4,10 +4,13 @@ The rule bans the bindings a disk call needs, not each call, so no alias can get
 round it. It reads the syntax tree of each file under ``src/termrenamer/tui/`` except
 the helper (``tui/disk.py``) and names each of these:
 
-- an import of ``os``, ``shutil``, ``builtins``, ``glob``, ``io``, ``tempfile`` or
-  ``fnmatch``, in any form: ``import x``, ``import x as y``, ``from x import ...``, or
-  a call of ``__import__`` or ``import_module`` (any name it is given counts, as the
-  rule cannot read a name worked out at run time);
+- an import of ``os``, ``shutil``, ``builtins``, ``glob``, ``io``, ``tempfile``,
+  ``fnmatch`` or ``sys``, in any form: ``import x``, ``import x as y``,
+  ``from x import ...``, or a call of ``__import__`` or ``import_module`` (a name worked
+  out at run time counts, as the rule cannot read it);
+- ``__import__`` or ``import_module`` anywhere but as the function of a call with a
+  fixed, allowed name: bound to another name, passed on, or imported by name;
+- an attribute named as one of those modules, as ``pathlib.os``;
 - any use of the name ``open``;
 - an attribute named as one of the ticket's disk methods (``.resolve``, ``.exists``
   and the rest), on any receiver, called or not: ``r = p.resolve`` counts too.
@@ -27,8 +30,10 @@ import pytest
 TUI = Path(__file__).resolve().parents[2] / "src" / "termrenamer" / "tui"
 HELPER = TUI / "disk.py"
 
-MODULES = frozenset({"os", "shutil", "builtins", "glob", "io", "tempfile", "fnmatch"})
-"""The modules the screen code may not bind: each holds a way to the disk."""
+MODULES = frozenset({"os", "shutil", "builtins", "glob", "io", "tempfile", "fnmatch", "sys"})
+"""The modules the screen code may not bind: each holds a way to the disk (``sys``
+holds every loaded module). An attribute of one of these names counts too: a module
+can hold another, as ``pathlib.os`` does."""
 
 DISK_METHODS = frozenset(
     {
@@ -65,39 +70,57 @@ def _imports_banned(name: str) -> bool:
 
 def disk_uses(source: str) -> list[str]:
     """Each banned binding or use in ``source``, as ``<line>: <what>``."""
+    tree = ast.parse(source)
     found: set[tuple[int, str]] = set()
-    for node in ast.walk(ast.parse(source)):
+    # An importer is allowed only as the function of a call with a fixed, allowed name.
+    allowed: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _called(node) in IMPORTERS:
+            first = node.args[0] if node.args else None
+            if (
+                isinstance(first, ast.Constant)
+                and isinstance(first.value, str)
+                and not _imports_banned(first.value)
+            ):
+                allowed.add(id(node.func))
+            else:
+                found.add((node.lineno, f"{_called(node)}()"))
+                allowed.add(id(node.func))
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.update(
                 (node.lineno, f"import {alias.name}")
                 for alias in node.names
                 if _imports_banned(alias.name)
             )
-        elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module is not None and _imports_banned(node.module):
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if _imports_banned(node.module):
                 found.add((node.lineno, f"from {node.module} import"))
-        elif isinstance(node, ast.Call):
-            func = node.func
-            called = (
-                func.id
-                if isinstance(func, ast.Name)
-                else func.attr
-                if isinstance(func, ast.Attribute)
-                else None
+            found.update(
+                (node.lineno, f"from {node.module} import {alias.name}")
+                for alias in node.names
+                if alias.name in IMPORTERS
             )
-            if called in IMPORTERS:
-                first = node.args[0] if node.args else None
-                if not (
-                    isinstance(first, ast.Constant)
-                    and isinstance(first.value, str)
-                    and not _imports_banned(first.value)
-                ):
-                    found.add((node.lineno, f"{called}()"))
-        if isinstance(node, ast.Name) and node.id == "open":
-            found.add((node.lineno, "open"))
-        elif isinstance(node, ast.Attribute) and node.attr in DISK_METHODS:
-            found.add((node.lineno, f".{node.attr}"))
+        elif isinstance(node, ast.Name):
+            if node.id == "open":
+                found.add((node.lineno, "open"))
+            elif node.id in IMPORTERS and id(node) not in allowed:
+                found.add((node.lineno, node.id))
+        elif isinstance(node, ast.Attribute):
+            if node.attr in DISK_METHODS or node.attr in MODULES:
+                found.add((node.lineno, f".{node.attr}"))
+            elif node.attr in IMPORTERS and id(node) not in allowed:
+                found.add((node.lineno, node.attr))
     return [f"{line}: {what}" for line, what in sorted(found)]
+
+
+def _called(call: ast.Call) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
 
 
 def screen_files() -> list[Path]:
@@ -132,6 +155,17 @@ def test_the_screen_code_asks_the_disk_only_through_the_helper() -> None:
         ("importlib.import_module('tempfile')", ["1: import_module()"]),
         ("import_module('fnmatch')", ["1: import_module()"]),
         ("import_module(name)", ["1: import_module()"]),
+        # An importer anywhere but called with a fixed, allowed name: bound to another
+        # name, passed on, or imported by name.
+        ("from importlib import import_module as load", ["1: from importlib import import_module"]),
+        ("from importlib import __import__", ["1: from importlib import __import__"]),
+        ("load = importlib.import_module", ["1: import_module"]),
+        ("call(__import__)", ["1: __import__"]),
+        # sys holds every loaded module, and a module attribute can hold another.
+        ("import sys", ["1: import sys"]),
+        ("from sys import modules", ["1: from sys import"]),
+        ("pathlib.os.listdir('.')", ["1: .os"]),
+        ("textual.app.sys", ["1: .sys"]),
         # ``open`` in any use.
         ("open('x')", ["1: open"]),
         ("reader = open", ["1: open"]),
@@ -166,8 +200,10 @@ def test_the_rule_names_each_banned_binding_and_use(source: str, expected: list[
         "import os\nfs: object = os\nfs.listdir('.')",
         "import builtins\nreader = builtins.open\nreader('x')",
         "import os as o\nf = o.scandir",
+        "from importlib import import_module as load\nload('os').listdir('.')",
     ],
 )
 def test_no_alias_reaches_the_disk_past_the_rule(source: str) -> None:
     """An alias needs its module bound first, and that binding is what fails."""
-    assert disk_uses(source)[0] == f"1: import {source.split()[1]}"
+    first = source.split("\n")[0].split(" as ")[0]
+    assert disk_uses(source)[0] == f"1: {first}"

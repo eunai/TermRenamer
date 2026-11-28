@@ -35,7 +35,7 @@ __all__ = [
     "is_regular_file",
     "list_folder",
     "start_folder",
-    "status",
+    "unreadable",
     "working_folder",
 ]
 
@@ -90,10 +90,17 @@ def is_regular_file(path: Path) -> Answer[bool]:
     return ask(path.is_file)
 
 
-def status(path: Path) -> Answer[os.stat_result]:
-    """What the disk holds for ``path``, as ``Path.stat`` gives it. pathlib reads an
-    error from here as "not a folder" and "not a file"; this keeps the reason."""
-    return ask(path.stat)
+def unreadable(path: Path) -> str | None:
+    """Why the disk cannot say what ``path`` is, or ``None`` when it can, or when it is
+    a link to nothing. pathlib reads such an error as "not a folder" and "not a file";
+    this keeps the reason."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return None  # a link to nothing: neither a folder nor a file
+    except FAILURES as exc:
+        return error_reason(exc)
+    return None
 
 
 def expand_user(path: Path) -> Answer[Path]:

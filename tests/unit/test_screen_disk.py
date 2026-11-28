@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import errno
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -20,7 +21,6 @@ CALLS: dict[str, tuple[str, Callable[[Path], disk.Answer[object]]]] = {
     "is_regular_file": ("is_file", disk.is_regular_file),
     "expand_user": ("expanduser", disk.expand_user),
     "list_folder": ("iterdir", disk.list_folder),
-    "status": ("stat", disk.status),
 }
 
 ERRORS: dict[str, tuple[BaseException, str]] = {
@@ -38,7 +38,9 @@ ERRORS: dict[str, tuple[BaseException, str]] = {
 
 def test_the_helper_names_each_function_the_test_drives() -> None:
     assert sorted(CALLS) == sorted(
-        name for name in disk.__all__ if name not in {"Answer", "ask", "ask_later", "start_folder"}
+        name
+        for name in disk.__all__
+        if name not in {"Answer", "ask", "ask_later", "start_folder", "unreadable"}
     )
 
 
@@ -69,7 +71,7 @@ def test_the_answers_when_the_disk_answers(tmp_path: Path) -> None:
     assert disk.is_folder(video) == disk.Answer(False)
     assert disk.is_regular_file(video) == disk.Answer(True)
     assert disk.list_folder(backups) == disk.Answer((video,))
-    assert disk.status(video).value == video.stat()
+    assert disk.unreadable(video) is None
     assert disk.expand_user(Path("~")).value == Path.home()
     gone = disk.list_folder(backups / "gone")
     # The system's own words: Windows gives its own text for a missing folder.
@@ -121,3 +123,23 @@ async def test_ask_and_ask_later_give_the_reason_for_each_error(error: str) -> N
     assert disk.ask(failing) == disk.Answer(reason=reason)
     assert await disk.ask_later(failing_later) == disk.Answer(reason=reason)
     assert disk.ask(lambda: 3) == disk.Answer(3)
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+def test_unreadable_gives_the_reason_for_each_error(
+    error: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raised, reason = ERRORS[error]
+
+    def failing(*_: object, **__: object) -> object:
+        raise raised
+
+    monkeypatch.setattr(Path, "stat", failing)
+    assert disk.unreadable(tmp_path) == reason
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a link needs a privilege on Windows")
+def test_a_link_to_nothing_is_not_unreadable(tmp_path: Path) -> None:
+    link = tmp_path / "Harbour Lights S01E01.mkv"
+    link.symlink_to(tmp_path / "gone")
+    assert disk.unreadable(link) is None

@@ -59,6 +59,9 @@ class _Listing(DirectoryNavigation):
         self._app_thread = threading.get_ident()
         self._folders: frozenset[Path] = frozenset()
         """The listed entries that are folders, as the listing found them."""
+        self.opening: str | None = None
+        """Why the listing is not on the folder the dialog was opened in, to say with
+        its first listing."""
 
     @property
     def _styles(self) -> DirectoryEntryStyling:
@@ -90,7 +93,7 @@ class _Listing(DirectoryNavigation):
             why = folder.reason or file.reason
             if why is None and not (folder.value or file.value):
                 # Neither: pathlib answers so when it cannot look, too.
-                why = disk.status(entry).reason
+                why = disk.unreadable(entry)
             if why is None and (folder.value or (self.show_files and file.value)):
                 # The package's entry asks the disk again: its link mark, size and time.
                 made = disk.ask(partial(DirectoryEntry, location / entry.name, styles))
@@ -124,7 +127,8 @@ class _Listing(DirectoryNavigation):
         self._entries = entries
         self._folders = folders
         up = self._show()
-        if (text := up or said) is not None:
+        opening, self.opening = self.opening, None
+        if (text := opening or up or said) is not None:
             self.post_message(self.Says(text))
 
     class Says(Message):
@@ -180,8 +184,13 @@ class _Listing(DirectoryNavigation):
     def _on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """Enter or a double click on an entry: the package's going in or choosing, in
         place of its own handler; when the disk cannot say what the entry is, the
-        dialog says why and stays on its folder."""
+        dialog says why and stays on its folder. The package's own check reads a refused
+        permission as "not a folder", so the kind is asked here first."""
         event.prevent_default()
+        option = event.option
+        if isinstance(option, DirectoryEntry) and (why := disk.is_folder(option.location).reason):
+            self.post_message(self.Says(_CANNOT_USE.format(reason=why)))
+            return
         _guarded(
             self,
             _CANNOT_USE,
@@ -244,18 +253,32 @@ def _say(dialog: FileSystemPickerScreen, text: str) -> None:
 
 def _safe(widgets: Iterable[Widget], location: Path) -> Iterator[Widget]:
     """``widgets`` from a dialog's compose, its folder listing and its current folder
-    swapped for the app's own."""
+    swapped for the app's own, and its list of drives (Windows) named. The package's
+    own widgets were made at the top of the disk, which asks it nothing; the listing
+    for ``location`` is made here, through the guard: when the disk fails there, it
+    opens at the top of the disk and says why."""
     for widget in widgets:
         if type(widget) is DirectoryNavigation:
-            listing = _Listing(location)
+            made = disk.ask(partial(_Listing, location))
+            listing = made.value or _Listing(_top(location))
+            if made.reason is not None:
+                listing.opening = _CANNOT_READ.format(reason=made.reason)
             listing.id = "listing"
             yield listing
+        elif isinstance(widget, DriveNavigation):
+            widget.id = "drive"
+            yield widget
         elif type(widget) is CurrentDirectory:
             yield _Folder(id="current-folder")
         else:
             if isinstance(widget, Input):
                 widget.id = "file-name"
             yield widget
+
+
+def _top(location: Path) -> Path:
+    """The top of the disk ``location`` is on, its drive kept (Windows)."""
+    return Path(location.anchor)
 
 
 class _Suggestions(SuggestPath):
@@ -272,6 +295,8 @@ class _Suggestions(SuggestPath):
         answer = await disk.ask_later(partial(SuggestPath.get_suggestion, self, value))
         if answer.reason is not None:
             self.failed = (value, _CANNOT_USE.format(reason=answer.reason))
+        elif self.failed is not None and self.failed[0] == value:
+            self.failed = None  # the disk answers for it again
         return answer.value
 
     async def _get_suggestion(self, requester: DOMNode, value: str) -> None:
@@ -311,7 +336,7 @@ class FilePicker(_Guarded, FileOpen):
     """
 
     def __init__(self, location: Path) -> None:
-        super().__init__(str(location))
+        super().__init__(str(_top(location)))
         self._start = location
         self._suggest_path = _Suggestions()
 
@@ -352,7 +377,7 @@ class FolderPicker(_Guarded, SelectDirectory):
     """The folder dialog, opening at ``location``."""
 
     def __init__(self, location: Path) -> None:
-        super().__init__(str(location))
+        super().__init__(str(_top(location)))
         self._start = location
 
     def compose(self) -> Iterator[Widget]:

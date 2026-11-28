@@ -1,11 +1,11 @@
 """Every way into the file and folder dialogs' package is guarded.
 
-Each entry point (the listing, moving up, going into a folder by Enter or by a double
-click, Enter and Select on a typed path, the suggester, showing hidden entries, and
-choosing a drive) meets each of the three errors (``OSError``, ``ValueError`` and
-``RuntimeError``) raised by each ``Path`` method the package calls there. Each time
-the dialog stays open, its error line says why, the entries the disk can read stay
-listed, and the app keeps running.
+Each entry point (opening the dialog, the listing, moving up, going into a folder by
+Enter or by a double click, Enter and Select on a typed path, the suggester, showing
+hidden entries, and choosing a drive) meets each of the three errors (``OSError``,
+``ValueError`` and ``RuntimeError``) raised by each ``Path`` method the package calls
+there. Each time the dialog stays open, its error line says why, the entries the disk
+can read stay listed, and the app keeps running.
 
 The disk fails only for a path that holds ``Lock`` (``Locked``, ``Locked tape.mkv``),
 or for a pattern that does; the test names and their ids hold no ``Lock``, so the
@@ -216,6 +216,8 @@ def entries() -> list[tuple[str, str, str, Entry]]:
                 )
             )
         for method in ("expanduser", "absolute"):
+            # The listing is built for the folder the dialog opens in.
+            cases.append((key, "opening", method, Entry("Locked", True, nothing, READ, ())))
             cases.append(
                 (
                     key,

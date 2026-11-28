@@ -125,6 +125,8 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
         (backups / file_name).write_bytes(b"x")
     video = f"{on_disk} holiday.mkv"
     (backups / video).write_bytes(b"x")
+    # A Straggler: Apply merges it into the show's folder, and says so by the name.
+    (backups / "notes.txt").write_bytes(b"x")
     backups = backups.resolve()
     root = (tmp_path / "Library" / on_disk).resolve()
     shown_root = f"{root}{os.sep}"
@@ -223,16 +225,25 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
 
         await press(pilot, "enter")
         assert isinstance(app.screen, ApplyConfirm)
-        line(
+        check(
             "Apply confirm",
-            "#confirm-lines",
-            0,
-            f"Rename 2 videos into show folders under {shown_root}.",
+            text(app, "#confirm-lines").splitlines(),
+            [
+                f"Rename 2 videos into show folders under {shown_root}.",
+                "Skip 1 video: 1 not recognised",
+                f"Merge 1 Straggler ({name})",
+                "",
+                "Nothing has been renamed yet.",
+            ],
         )
         await press(pilot, "y")
         await settle(pilot)
         assert app.stage is Stage.APPLIED
-        line("Applied, the not-renamed row", "#applied-list", 0, f"{video}  {backups}{sep}")
+        check(
+            "Applied, the not-renamed rows",
+            text(app, "#applied-list").splitlines(),
+            [f"{video}  {backups}{sep}", "    not recognised: its name could not be read"],
+        )
         await press(pilot, "l")
         assert isinstance(app.screen, LogsView)
         logged = text(app, "#log-lines").splitlines()

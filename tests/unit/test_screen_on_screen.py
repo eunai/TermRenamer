@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+import sys
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 from textual.pilot import Pilot
 from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList, Switch, Tree
+from textual_fspicker import base_dialog
+from textual_fspicker.parts import drive_navigation
 
 from termrenamer.core.models import Candidate
 from termrenamer.tui.app import TermRenamerApp
@@ -396,5 +400,46 @@ INVENTORY: dict[str, dict[str, bool]] = {
 }
 """Each place's controls: each id, and whether it is enabled."""
 
+WINDOWS_DIALOG = enabled("#drive")
+"""What the file and folder dialogs add on Windows: the list of drives."""
+if sys.platform == "win32":
+    for _place in ("File dialog", "Folder dialog"):
+        INVENTORY[_place] = INVENTORY[_place] | WINDOWS_DIALOG
+
 APPLY = {True: "#apply-under", False: "#apply"}
 """The Apply button at the Preview, by whether the Poster panel shows."""
+
+
+class _WindowsDrive:
+    """What the drive list asks of a path, as Windows answers for drive C."""
+
+    @staticmethod
+    def of(_: object = "") -> SimpleNamespace:
+        drive = PureWindowsPath("C:\\")
+        return SimpleNamespace(drive=drive.drive, absolute=lambda: drive)
+
+
+@pytest.mark.parametrize(
+    ("key", "dialog", "place"),
+    [("a", FilePicker, "File dialog"), ("f", FolderPicker, "Folder dialog")],
+)
+async def test_the_dialogs_list_the_drives_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, dialog: type, place: str
+) -> None:
+    """On Windows the dialogs' package adds a list of drives: it is a control of the
+    dialog, and on screen, at the smallest supported size."""
+    monkeypatch.setattr(base_dialog.sys, "platform", "win32")
+    # The drive list's module alone sees one Windows drive; the rest keeps real paths.
+    monkeypatch.setattr(drive_navigation.sys, "platform", "win32")
+    monkeypatch.setattr(drive_navigation, "listdrives", lambda: ["C:\\"])
+    monkeypatch.setattr(drive_navigation, "MakePath", _WindowsDrive)
+    monkeypatch.chdir(tmp_path)
+    app = make_app()
+    async with app.run_test(size=SIZES[0]) as pilot:
+        await press(pilot, key)
+        await settle(pilot)
+        assert isinstance(app.screen, dialog)
+        found = inventory_problems(app, INVENTORY[place] | WINDOWS_DIALOG)
+        await press(pilot, "escape")
+
+    assert found == []

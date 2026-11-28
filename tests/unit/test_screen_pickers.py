@@ -16,6 +16,7 @@ import pytest
 from textual import events
 from textual.widgets import Input
 from textual_fspicker import FileOpen, SelectDirectory
+from textual_fspicker.base_dialog import Dialog
 
 from termrenamer.core.models import ScanMode
 from termrenamer.tui.views import SettingsView
@@ -284,8 +285,15 @@ async def test_a_folder_that_lists_but_cannot_be_entered_says_why_in_the_folder_
 
 @pytest.mark.parametrize(("key", "kind"), [("a", FileOpen), ("f", SelectDirectory)])
 @pytest.mark.parametrize("call", ["is_dir", "resolve"])
+# A refused permission too: the package reads it as "not a folder" by itself.
+@pytest.mark.parametrize("number", [errno.EIO, errno.EACCES])
 async def test_choosing_a_listed_folder_the_disk_cannot_answer_for_says_why_and_keeps_the_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, kind: type, call: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    kind: type,
+    call: str,
+    number: int,
 ) -> None:
     """Enter on a listed folder checks it on the disk; when the disk fails there, the
     dialog stays open on its folder and says why, and the queue stays."""
@@ -299,7 +307,7 @@ async def test_choosing_a_listed_folder_the_disk_cannot_answer_for_says_why_and_
 
     def failing(path: Path, *args: object, **kwargs: object) -> object:
         if path.name == "Inside":
-            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            raise OSError(number, os.strerror(number), str(path))
         return real(path, *args, **kwargs)
 
     app = make_app()
@@ -319,7 +327,7 @@ async def test_choosing_a_listed_folder_the_disk_cannot_answer_for_says_why_and_
         running = app.is_running
 
     assert isinstance(dialog, kind)
-    assert f"This path cannot be used: {os.strerror(errno.EIO)}" in text
+    assert f"This path cannot be used: {os.strerror(number)}" in text
     # Still on its own folder (the folder dialog cuts a long one from the left).
     assert f"{os.sep}Start " in text
     assert running
@@ -523,3 +531,43 @@ async def test_a_link_the_disk_refuses_to_follow_is_named_and_its_neighbours_sta
     if key == "a":
         assert "Harbour Lights S01E01.mkv" in text
     assert running
+
+
+async def test_a_suggestion_the_disk_answers_again_clears_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk fails once while the name is typed, so the dialog says why; typed again
+    once the disk answers, the name gets its suggestion and the reason goes."""
+    start = (tmp_path / "Backups").resolve()
+    start.mkdir()
+    (start / "Harbour Lights S01E01.mkv").write_bytes(b"x")
+    monkeypatch.chdir(start)
+    exists = Path.exists
+    failing = [True]
+
+    def flaky(path: Path, *args: object, **kwargs: object) -> bool:
+        if failing[0] and path.name.startswith("Harbour"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return exists(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "exists", flaky)
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        await press(pilot, "a")
+        await wait_for_listing(pilot)
+        field = app.screen.query_one(Input)
+        field.focus()
+        field.value = "Harbour"
+        await wait_for_listing(pilot)
+        first = app.screen.query_one(Dialog).border_subtitle
+        field.value = ""
+        failing[0] = False
+        await wait_for_listing(pilot)
+        field.value = "Harbour"
+        await wait_for_listing(pilot)
+        await pilot.pause()
+        second = app.screen.query_one(Dialog).border_subtitle
+        await press(pilot, "escape")
+
+    assert str(first) == f"This path cannot be used: {os.strerror(errno.EIO)}"
+    assert not second
