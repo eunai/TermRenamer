@@ -491,52 +491,35 @@ async def test_a_typed_path_with_a_nul_character_gets_no_suggestion_and_keeps_th
     assert sources == (queued.resolve(),)
 
 
-FAILURES = {
-    "is_dir raises an input/output error": (
-        "is_dir",
-        OSError(errno.EIO, os.strerror(errno.EIO)),
-        os.strerror(errno.EIO),
-    ),
-    "is_file raises an input/output error": (
-        "is_file",
-        OSError(errno.EIO, os.strerror(errno.EIO)),
-        os.strerror(errno.EIO),
-    ),
-    "stat raises a RuntimeError": ("stat", RuntimeError("the disk is gone"), "the disk is gone"),
-}
-"""How the disk fails on one entry of a folder: the Path method, its error and the
-reason the dialog gives."""
-
-
-@pytest.mark.parametrize("failure", sorted(FAILURES))
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod cannot refuse a folder on Windows")
 @pytest.mark.parametrize("key", ["a", "f"])
-async def test_an_entry_the_disk_fails_on_says_why_and_keeps_the_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, failure: str
+async def test_a_link_the_disk_refuses_to_follow_is_named_and_its_neighbours_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
-    """The disk fails when asked about one entry of the folder: the listing is left
-    empty and says why, as when the folder cannot be listed, and the app keeps
-    running."""
-    method, error, reason = FAILURES[failure]
+    """A link into a folder that refuses to be looked in: the disk cannot say what the
+    link is, so it is left out and named on the error line; the readable folders and
+    files beside it stay listed, as in v0.2.0."""
     start = (tmp_path / "Backups").resolve()
     (start / "Harbour Lights").mkdir(parents=True)
-    (start / "failing disk.mkv").write_bytes(b"x")
+    (start / "Harbour Lights S01E01.mkv").write_bytes(b"x")
+    refused = tmp_path / "Refused"
+    (refused / "Night Ferry").mkdir(parents=True)
+    (start / "Night Ferry link").symlink_to(refused / "Night Ferry")
     monkeypatch.chdir(start)
-    real = getattr(Path, method)
-
-    def asks(path: Path, *args: object, **kwargs: object) -> object:
-        if path.name == "failing disk.mkv":
-            raise error
-        return real(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, method, asks)
     app = make_app()
-    async with app.run_test(size=WIDE) as pilot:
-        await press(pilot, key)
-        await wait_for_listing(pilot)
-        text = screen_text(app)
-        monkeypatch.setattr(Path, method, real)
-        await press(pilot, "escape")
-        running = app.is_running
+    refused.chmod(0o000)
+    try:
+        async with app.run_test(size=WIDE) as pilot:
+            await press(pilot, key)
+            await wait_for_listing(pilot)
+            text = screen_text(app)
+            await press(pilot, "escape")
+            running = app.is_running
+    finally:
+        refused.chmod(0o755)
 
-    assert f"This folder cannot be read: {reason}" in text
+    assert f"Night Ferry link cannot be read: {os.strerror(errno.EACCES)}" in text
+    assert "Harbour Lights" in text
+    if key == "a":
+        assert "Harbour Lights S01E01.mkv" in text
     assert running

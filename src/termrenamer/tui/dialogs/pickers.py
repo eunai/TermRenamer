@@ -24,35 +24,41 @@ Parts of the package's dialogs are swapped for, or wrapped by, the app's own:
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from functools import partial
 from pathlib import Path
 
 from rich.cells import cell_len
 from textual import on, work
 from textual.content import Content
+from textual.dom import DOMNode
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList
 from textual.worker import Worker, get_current_worker
 from textual_fspicker import FileOpen, SelectDirectory
+from textual_fspicker.base_dialog import FileSystemPickerScreen
 from textual_fspicker.file_dialog import BaseFileDialog
 from textual_fspicker.parts import CurrentDirectory, DirectoryNavigation
 from textual_fspicker.parts.directory_navigation import DirectoryEntry, DirectoryEntryStyling
+from textual_fspicker.parts.drive_navigation import DriveNavigation
 from textual_fspicker.suggest_path import SuggestPath
 
 from termrenamer.tui import disk
-from termrenamer.tui.words import NO_NUL, NUL, error_reason
+from termrenamer.tui.words import NO_NUL, NUL
 
 
 class _Listing(DirectoryNavigation):
     """The dialog's folder listing, reading its entry styles on the app's thread only,
     showing only the listing of the folder it is on, and saying why when the disk
-    fails it."""
+    fails it. Every call into the package's listing goes through :func:`disk.ask`."""
 
     def __init__(self, location: Path) -> None:
         super().__init__(location)
         # Built during the dialog's compose, so on the app's thread.
         self._app_thread = threading.get_ident()
+        self._folders: frozenset[Path] = frozenset()
+        """The listed entries that are folders, as the listing found them."""
 
     @property
     def _styles(self) -> DirectoryEntryStyling:
@@ -66,46 +72,60 @@ class _Listing(DirectoryNavigation):
     @work(exclusive=True, thread=True)
     def _load(self) -> None:
         """List the current folder off the app's thread, as the package does, into a
-        list of this listing's own; the app's thread shows it if it is still wanted."""
+        list of this listing's own; the app's thread shows it if it is still wanted.
+        An entry the disk cannot read is left out, and the dialog names it; the
+        entries it can read stay listed."""
         worker = get_current_worker()
         location = self._location
         styles = self._styles
         entries: list[DirectoryEntry] = []
+        folders: set[Path] = set()
+        unread: list[tuple[str, str]] = []
         listed = disk.list_folder(location)  # gone, refused, or the disk failed
-        reason = listed.reason
-        try:
-            for entry in listed.value or ():
-                if worker.is_cancelled:
-                    return
-                # An entry the disk cannot say is a folder or a file leaves the
-                # listing empty, with the disk's reason.
-                folder = disk.is_folder(entry)
-                file = disk.is_regular_file(entry) if folder.value is False else folder
-                if (why := folder.reason or file.reason) is not None:
-                    entries, reason = [], why
-                    break
-                if folder.value or (self.show_files and file.value):
-                    # The package's entry asks the disk again, for its icon.
-                    entries.append(DirectoryEntry(location / entry.name, styles))
-        except (OSError, ValueError, RuntimeError) as exc:
-            entries, reason = [], error_reason(exc)
-        self.app.call_from_thread(self._listed, worker, location, entries, reason)
+        for entry in listed.value or ():
+            if worker.is_cancelled:
+                return
+            folder = disk.is_folder(entry)
+            file = disk.is_regular_file(entry) if folder.value is False else folder
+            why = folder.reason or file.reason
+            if why is None and not (folder.value or file.value):
+                # Neither: pathlib answers so when it cannot look, too.
+                why = disk.status(entry).reason
+            if why is None and (folder.value or (self.show_files and file.value)):
+                # The package's entry asks the disk again: its link mark, size and time.
+                made = disk.ask(partial(DirectoryEntry, location / entry.name, styles))
+                why = made.reason
+                if made.value is not None:
+                    entries.append(made.value)
+                    if folder.value:
+                        folders.add(made.value.location)
+            if why is not None:
+                unread.append((entry.name, why))
+        if listed.reason is not None:
+            said: str | None = _CANNOT_READ.format(reason=listed.reason)
+        elif unread:
+            said = _unread(unread)
+        else:
+            said = None
+        self.app.call_from_thread(self._listed, worker, location, entries, frozenset(folders), said)
 
     def _listed(
         self,
         worker: Worker[None],
         location: Path,
         entries: list[DirectoryEntry],
-        reason: str | None,
+        folders: frozenset[Path],
+        said: str | None,
     ) -> None:
         """Show ``entries``, read by ``worker`` from ``location``, unless the person
         has moved on since: a later listing was started, or the folder changed."""
         if worker.is_cancelled or location != self._location:
             return
         self._entries = entries
-        self._repopulate_display()
-        if reason is not None:
-            self.post_message(self.Says(_CANNOT_READ.format(reason=reason)))
+        self._folders = folders
+        up = self._show()
+        if (text := up or said) is not None:
+            self.post_message(self.Says(text))
 
     class Says(Message):
         """The line the dialog's error line should show, as plain text.
@@ -118,25 +138,70 @@ class _Listing(DirectoryNavigation):
             super().__init__()
             self.text = text
 
-    def _repopulate_display(self) -> None:
-        """List the entries read, with ``..`` first. When even ``..`` cannot be looked at
-        (the folder can be listed but not entered, or not at all), the listing is left
-        with no entry and the dialog says why."""
-        try:
-            super()._repopulate_display()
-        except OSError as exc:
+    def _sort(self, entries: Iterable[DirectoryEntry]) -> Iterable[DirectoryEntry]:
+        """Folders first, then by name, as the package sorts, from what the listing
+        found: the package asks the disk again here, on the app's thread."""
+        if not self.sort_display:
+            return entries
+        return sorted(
+            entries, key=lambda entry: (entry.location not in self._folders, entry.location.name)
+        )
+
+    def _show(self) -> str | None:
+        """List the entries read, with ``..`` first; the reason when ``..`` cannot be
+        looked at (the folder can be listed but not entered). The other entries stay
+        listed then."""
+        styles = self._styles
+        up = (
+            None
+            if self.is_root
+            else disk.ask(partial(DirectoryEntry, self._location / "..", styles))
+        )
+        with self.app.batch_update():
             self.clear_options()
-            self.post_message(self.Says(_CANNOT_READ.format(reason=error_reason(exc))))
+            if up is not None and up.value is not None:
+                self.add_option(up.value)
+            self.add_options(
+                self._sort(entry for entry in self._entries if not self.hide(entry.location))
+            )
+        self._settle_highlight()
+        if up is not None and up.reason is not None:
+            return _CANNOT_READ.format(reason=up.reason)
+        return None
+
+    def _repopulate_display(self) -> None:
+        """The package's redraw (hidden entries shown or not, the order changed)."""
+        if (text := self._show()) is not None:
+            self.post_message(self.Says(text))
+
+    def action_navigate_up(self) -> None:
+        _guarded(self, _CANNOT_READ, super().action_navigate_up)
 
     def _on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Enter on an entry: the package's going in or choosing, in place of its own
-        handler; when the disk cannot say what the entry is, the dialog says why and
-        stays on its folder."""
+        """Enter or a double click on an entry: the package's going in or choosing, in
+        place of its own handler; when the disk cannot say what the entry is, the
+        dialog says why and stays on its folder."""
         event.prevent_default()
-        try:
-            DirectoryNavigation._on_option_list_option_selected(self, event)  # noqa: SLF001
-        except OSError as exc:
-            self.post_message(self.Says(_CANNOT_USE.format(reason=error_reason(exc))))
+        _guarded(
+            self,
+            _CANNOT_USE,
+            partial(DirectoryNavigation._on_option_list_option_selected, self, event),  # noqa: SLF001
+        )
+
+
+def _guarded(node: Widget, template: str, call: Callable[[], object]) -> None:
+    """Run ``call``, a call into the dialogs' package; when the disk fails it, ``node``
+    says why on its dialog's error line."""
+    answer = disk.ask(call)
+    if answer.reason is not None:
+        node.post_message(_Listing.Says(template.format(reason=answer.reason)))
+
+
+def _unread(unread: list[tuple[str, str]]) -> str:
+    """The line for the entries the disk could not read: the first, by name."""
+    (name, reason), *others = unread
+    more = f" and {len(others)} more" if others else ""
+    return _CANNOT_READ_ENTRY.format(name=name, more=more, reason=reason)
 
 
 class _Folder(CurrentDirectory):
@@ -168,8 +233,11 @@ is."""
 _CANNOT_READ = "This folder cannot be read: {reason}"
 """What the dialogs' error line says when a folder cannot be listed."""
 
+_CANNOT_READ_ENTRY = "{name}{more} cannot be read: {reason}"
+"""What the dialogs' error line says when the disk cannot read an entry."""
 
-def _say(dialog: FileOpen | SelectDirectory, text: str) -> None:
+
+def _say(dialog: FileSystemPickerScreen, text: str) -> None:
     """Show ``text`` on ``dialog``'s error line, as plain text."""
     dialog._set_error(Content(text))  # type: ignore[arg-type]  # noqa: SLF001
 
@@ -179,27 +247,68 @@ def _safe(widgets: Iterable[Widget], location: Path) -> Iterator[Widget]:
     swapped for the app's own."""
     for widget in widgets:
         if type(widget) is DirectoryNavigation:
-            yield _Listing(location)
+            listing = _Listing(location)
+            listing.id = "listing"
+            yield listing
         elif type(widget) is CurrentDirectory:
-            yield _Folder()
+            yield _Folder(id="current-folder")
         else:
+            if isinstance(widget, Input):
+                widget.id = "file-name"
             yield widget
 
 
 class _Suggestions(SuggestPath):
     """The package's path suggestions, with none for a path the disk cannot answer for
     (a folder that refuses to be looked in, a name too long) or that no path can be
-    (one holding a NUL character, or text the file system cannot encode)."""
+    (one holding a NUL character, or text the file system cannot encode). The reason
+    is kept with the text it is for, and the dialog says it while that text is typed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed: tuple[str, str] | None = None
 
     async def get_suggestion(self, value: str) -> str | None:
-        try:
-            return await super().get_suggestion(value)
-        except (OSError, ValueError):
-            return None
+        answer = await disk.ask_later(partial(SuggestPath.get_suggestion, self, value))
+        if answer.reason is not None:
+            self.failed = (value, _CANNOT_USE.format(reason=answer.reason))
+        return answer.value
+
+    async def _get_suggestion(self, requester: DOMNode, value: str) -> None:
+        await super()._get_suggestion(requester, value)
+        if self.failed is not None and self.failed[0] == value:
+            requester.post_message(_Listing.Says(self.failed[1]))
 
 
-class FilePicker(FileOpen):
+class _Guarded(FileSystemPickerScreen):
+    """What both dialogs share: their error line says what the listing says, and a
+    chosen drive goes through the guard."""
+
+    ERROR_PERMISSION_ERROR = _CANNOT_READ.format(reason="Permission denied")
+
+    @on(_Listing.Says)
+    def _on_says(self, event: _Listing.Says) -> None:
+        event.stop()
+        _say(self, event.text)
+
+    @on(DriveNavigation.DriveSelected)
+    def _change_drive(self, event: DriveNavigation.DriveSelected) -> None:
+        """A drive chosen (Windows): the package's going there, guarded, in place of its
+        own handler."""
+        event.prevent_default()
+        _guarded(self, _CANNOT_USE, partial(FileSystemPickerScreen._change_drive, self, event))  # noqa: SLF001
+
+
+class FilePicker(_Guarded, FileOpen):
     """The file dialog, opening at ``location``."""
+
+    # The package gives the name field 2fr, which takes the whole bar and pushes Select
+    # and Cancel out of the dialog.
+    DEFAULT_CSS = """
+    FilePicker InputBar Input {
+        width: 1fr;
+    }
+    """
 
     def __init__(self, location: Path) -> None:
         super().__init__(str(location))
@@ -209,12 +318,17 @@ class FilePicker(FileOpen):
     def compose(self) -> Iterator[Widget]:
         return _safe(super().compose(), self._start)
 
-    ERROR_PERMISSION_ERROR = _CANNOT_READ.format(reason="Permission denied")
-
-    @on(_Listing.Says)
-    def _on_says(self, event: _Listing.Says) -> None:
-        event.stop()
-        _say(self, event.text)
+    @on(Input.Changed)
+    def _typed(self, event: Input.Changed) -> None:
+        """Typing clears the error line, unless the suggester has already found that
+        the disk cannot answer for the text now typed. In place of the package's own
+        handler, which would clear it again."""
+        event.prevent_default()
+        self._set_error()
+        suggester = self._suggest_path
+        failed = suggester.failed if isinstance(suggester, _Suggestions) else None
+        if failed is not None and failed[0] == self.query_one(Input).value:
+            _say(self, failed[1])
 
     @on(Input.Submitted)
     @on(Button.Pressed, "#select")
@@ -223,16 +337,18 @@ class FilePicker(FileOpen):
         tell what the typed path is (a name too long) or no path can be it (one holding
         a NUL character), say so and keep the dialog."""
         event.prevent_default()
-        if NUL in self.query_one(Input).value:
+        typed = self.query_one(Input).value
+        if NUL in typed:
             _say(self, _CANNOT_USE.format(reason=NO_NUL))
             return
-        try:
-            BaseFileDialog._confirm_file(self, event)  # noqa: SLF001
-        except (OSError, ValueError) as exc:
-            _say(self, _CANNOT_USE.format(reason=error_reason(exc)))
+        # The package says a home folder it cannot find in words of its own.
+        if typed.startswith("~") and (why := disk.expand_user(Path(typed)).reason):
+            _say(self, _CANNOT_USE.format(reason=why))
+            return
+        _guarded(self, _CANNOT_USE, partial(BaseFileDialog._confirm_file, self, event))  # noqa: SLF001
 
 
-class FolderPicker(SelectDirectory):
+class FolderPicker(_Guarded, SelectDirectory):
     """The folder dialog, opening at ``location``."""
 
     def __init__(self, location: Path) -> None:
@@ -241,10 +357,3 @@ class FolderPicker(SelectDirectory):
 
     def compose(self) -> Iterator[Widget]:
         return _safe(super().compose(), self._start)
-
-    ERROR_PERMISSION_ERROR = _CANNOT_READ.format(reason="Permission denied")
-
-    @on(_Listing.Says)
-    def _on_says(self, event: _Listing.Says) -> None:
-        event.stop()
-        _say(self, event.text)

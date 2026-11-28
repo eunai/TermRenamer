@@ -104,14 +104,14 @@ class SettingsView(Screen[None]):
         width: 76;
         max-width: 100%;
         height: 1fr;
-        padding: 2 2 0 2;
+        padding: 1 2 0 2;
     }
     SettingsView #settings-title {
         text-style: bold;
     }
     SettingsView #settings-intro {
         color: $tr-dim;
-        margin-bottom: 2;
+        margin-bottom: 1;
     }
     SettingsView .setting-row {
         height: 1;

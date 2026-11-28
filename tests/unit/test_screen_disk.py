@@ -20,6 +20,7 @@ CALLS: dict[str, tuple[str, Callable[[Path], disk.Answer[object]]]] = {
     "is_regular_file": ("is_file", disk.is_regular_file),
     "expand_user": ("expanduser", disk.expand_user),
     "list_folder": ("iterdir", disk.list_folder),
+    "status": ("stat", disk.status),
 }
 
 ERRORS: dict[str, tuple[BaseException, str]] = {
@@ -37,7 +38,7 @@ ERRORS: dict[str, tuple[BaseException, str]] = {
 
 def test_the_helper_names_each_function_the_test_drives() -> None:
     assert sorted(CALLS) == sorted(
-        name for name in disk.__all__ if name not in {"Answer", "start_folder"}
+        name for name in disk.__all__ if name not in {"Answer", "ask", "ask_later", "start_folder"}
     )
 
 
@@ -68,6 +69,7 @@ def test_the_answers_when_the_disk_answers(tmp_path: Path) -> None:
     assert disk.is_folder(video) == disk.Answer(False)
     assert disk.is_regular_file(video) == disk.Answer(True)
     assert disk.list_folder(backups) == disk.Answer((video,))
+    assert disk.status(video).value == video.stat()
     assert disk.expand_user(Path("~")).value == Path.home()
     gone = disk.list_folder(backups / "gone")
     # The system's own words: Windows gives its own text for a missing folder.
@@ -104,3 +106,18 @@ def test_the_start_folder_is_the_working_folder_then_the_home_folder(
 
     monkeypatch.setattr(Path, "cwd", gone)
     assert disk.start_folder() == Path.home()
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+async def test_ask_and_ask_later_give_the_reason_for_each_error(error: str) -> None:
+    raised, reason = ERRORS[error]
+
+    def failing() -> object:
+        raise raised
+
+    async def failing_later() -> object:
+        raise raised
+
+    assert disk.ask(failing) == disk.Answer(reason=reason)
+    assert await disk.ask_later(failing_later) == disk.Answer(reason=reason)
+    assert disk.ask(lambda: 3) == disk.Answer(3)

@@ -3,13 +3,23 @@ the worst content the screen meets.
 
 The smallest supported screen is 90 columns by 28 rows. Each place is driven by keys
 with 40 queued Sources, a Title with 40 videos, long names, a long typed search and
-many not-renamed lines. Then every button, input, switch and choice shown lies wholly
-inside the screen, uncovered, or inside its own scrolling container that is itself on
-screen; and the selected row of each list is in view.
+many not-renamed lines. At each place one table, :data:`INVENTORY`, gives the exact
+set of controls that must be shown, by id, and whether each is enabled. The check
+fails on a listed control that is missing, not displayed, or disabled where the table
+says enabled (or the reverse); on a shown control the table does not list; and on a
+control that does not lie wholly inside the screen, uncovered, and inside the viewport
+of every container around it, as it is now: a control larger than its viewport fails,
+and scrolling would not help. Only the rows of a list scroll: the selected row of each
+list must be wholly in view.
+
+A control is any shown widget that takes focus, and each button, input, switch,
+choice, Match picker row and tile; it is named ``#id``.
 """
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 import pytest
@@ -34,7 +44,6 @@ from .screen_driver import (
     TvStandIn,
     make_app,
     marked_cell,
-    pick_in_dialog,
     press,
     settings,
     settle,
@@ -84,29 +93,16 @@ def wholly_drawn(app: TermRenamerApp, widget: Widget) -> bool:
     return True
 
 
-def scroller(widget: Widget) -> Widget | None:
-    """The nearest container of ``widget`` that scrolls, or ``None``."""
+def inside_every_viewport(widget: Widget) -> bool:
+    """Whether ``widget`` lies wholly inside the viewport of each container around it,
+    at its scroll now: a widget scrolled out of view, or larger than its viewport,
+    does not."""
+    region = widget.region
     for node in widget.ancestors:
-        if isinstance(node, Widget) and (node.max_scroll_y > 0 or node.max_scroll_x > 0):
-            return node
-    return None
-
-
-def reachable(app: TermRenamerApp, widget: Widget, container: Widget) -> bool:
-    """Whether scrolling ``container``, itself drawn whole, brings ``widget`` whole into
-    view: along an axis the container does not scroll, the widget lies inside it."""
-    if not wholly_drawn(app, container):
-        return False
-    view, region = container.scrollable_content_region, widget.region
-    if not region.area:
-        return False
-    axes = (
-        (region.x, region.width, view.x, view.width, container.scroll_x, container.max_scroll_x),
-        (region.y, region.height, view.y, view.height, container.scroll_y, container.max_scroll_y),
-    )
-    for start, size, view_start, view_size, scrolled, most in axes:
-        at = start - view_start + round(scrolled)  # where it lies in the scrolled content
-        if not (at >= 0 and at + size <= view_size + round(most)):
+        if (
+            isinstance(node, Widget)
+            and node.scrollable_content_region.intersection(region) != region
+        ):
             return False
     return True
 
@@ -127,30 +123,59 @@ def selected_row_in_view(app: TermRenamerApp, widget: Widget) -> bool:
     return top <= line and line + lines <= top + rows
 
 
-def off_screen(app: TermRenamerApp, required: tuple[str | tuple[str, ...], ...]) -> list[str]:
-    """Each control of the top screen that is shown but not on screen, each list whose
-    selected row is out of view, and each of ``required`` (a selector, or selectors of
-    which one will do) that is not shown at all."""
-    missing = []
-    for need in required:
-        choices = (need,) if isinstance(need, str) else need
-        if not any(shown(widget) for choice in choices for widget in app.screen.query(choice)):
-            missing.append(" or ".join(choices))
+LISTS = (OptionList, Tree)
+"""The widgets whose rows scroll: the selected row of each must be in view."""
+
+
+def controls(app: TermRenamerApp) -> tuple[dict[str, Widget], list[str]]:
+    """Each control shown on the top screen, by ``#id``; and what is wrong with the
+    names: a control with no id, or two with one."""
+    found: dict[str, Widget] = {}
+    wrong: list[str] = []
     for widget in app.screen.query("*"):
-        if not shown(widget):
+        if not shown(widget) or not (widget.can_focus or isinstance(widget, (*CONTROLS, *LISTS))):
             continue
-        name = f"{type(widget).__name__}#{widget.id}"
-        if isinstance(widget, CONTROLS):
-            if wholly_drawn(app, widget):
-                continue
-            container = scroller(widget)
-            if container is None or not reachable(app, widget, container):
-                missing.append(name)
-        elif isinstance(widget, (OptionList, Tree)) and (
-            not wholly_drawn(app, widget) or not selected_row_in_view(app, widget)
-        ):
-            missing.append(f"{name} selection")
-    return missing
+        if widget.id is None:
+            wrong.append(f"a {type(widget).__name__} with no id")
+            continue
+        name = f"#{widget.id}"
+        if name in found:
+            wrong.append(f"two controls named {name}")
+        found[name] = widget
+    return found, wrong
+
+
+def inventory_problems(app: TermRenamerApp, inventory: dict[str, bool]) -> list[str]:
+    """What is wrong at the top screen against ``inventory``: each control's id, and
+    whether it is enabled."""
+    found, problems = controls(app)
+    for name, enabled in inventory.items():
+        widget = found.get(name)
+        if widget is None:
+            problems.append(f"{name} not shown")
+        elif widget.is_disabled == enabled:
+            problems.append(f"{name} {'disabled' if enabled else 'enabled'}")
+    problems += [f"{name} not in the table" for name in found if name not in inventory]
+    for name, widget in found.items():
+        if not (wholly_drawn(app, widget) and inside_every_viewport(widget)):
+            problems.append(f"{name} not wholly on screen")
+        elif isinstance(widget, LISTS) and not selected_row_in_view(app, widget):
+            problems.append(f"{name} selection out of view")
+    return problems
+
+
+DUMP = os.environ.get("ON_SCREEN_DUMP")
+"""A file to write each place's controls to, to read when the table changes."""
+
+
+def dump(place: str, app: TermRenamerApp, size: tuple[int, int], posters: bool) -> None:
+    if not DUMP:
+        return
+    found, _ = controls(app)
+    with open(DUMP, "a", encoding="utf-8") as out:  # noqa: PTH123
+        row = {"size": size, "posters": posters, "place": place}
+        row["controls"] = {name: not widget.is_disabled for name, widget in found.items()}
+        out.write(json.dumps(row) + "\n")
 
 
 # ------------------------------------------------------------------ worst-case content
@@ -223,10 +248,19 @@ async def walk(
         await pilot.pause()
         if screen is not None:
             assert isinstance(app.screen, screen), place
-        found[place] = off_screen(app, REQUIRED[place])
+        dump(place, app, app.size, show_posters)
+        inventory = INVENTORY[place]
+        if place.startswith("Preview"):
+            width, height = app.size
+            panel = show_posters and width >= 100 and height >= 35
+            inventory = inventory | enabled(APPLY[panel])
+        found[place] = inventory_problems(app, inventory)
 
+    await look("Queue, empty")
+    # Each Source as the folder dialog hands it over, without opening the dialog 40
+    # times: the dialog itself is checked below.
     for source in sources:
-        await pick_in_dialog(pilot, "f", source)
+        app._source_picked(source)  # noqa: SLF001
     await settle(pilot)
     await look("Queue, last Source selected")
     await press(pilot, *["up"] * SOURCES)
@@ -312,19 +346,24 @@ async def test_every_control_is_on_screen(
             tv.go.set()
 
     assert {place: missing for place, missing in found.items() if missing} == {}
-    assert len(found) == (14 if show_posters else 6)
+    assert len(found) == (15 if show_posters else 7)
 
 
-PREVIEW = ("#preview-titles", "#change-match", "#leave-out", ("#apply", "#apply-under"))
-REQUIRED: dict[str, tuple[str | tuple[str, ...], ...]] = {
-    "Queue, last Source selected": (
-        "#source-tree",
-        "#queue-build",
-        "#queue-clear",
-        "#queue-add-file",
-        "#queue-add-folder",
-    ),
-    "Settings": (
+def enabled(*names: str) -> dict[str, bool]:
+    return dict.fromkeys(names, True)
+
+
+QUEUE = enabled(
+    "#source-tree", "#queue-build", "#queue-clear", "#queue-add-file", "#queue-add-folder"
+)
+PREVIEW = enabled("#preview-titles", "#change-match", "#leave-out")
+CONFIRM = enabled("#confirm-yes", "#confirm-no")
+
+INVENTORY: dict[str, dict[str, bool]] = {
+    "Queue, empty": enabled("#queue-first-file", "#queue-first-folder"),
+    "Queue, last Source selected": QUEUE,
+    "Queue, first Source selected": QUEUE,
+    "Settings": enabled(
         "#tv-root",
         "#film-root",
         "#folder-rename",
@@ -334,28 +373,25 @@ REQUIRED: dict[str, tuple[str | tuple[str, ...], ...]] = {
         "#theme",
         "#settings-close",
     ),
-    "Help": ("HelpView VerticalScroll",),
-    "File dialog": ("DirectoryNavigation", "Input", "#select", "#cancel"),
-    "Folder dialog": ("DirectoryNavigation", "#select", "#cancel"),
-    "Plan": ("#plan-titles", "#plan-status ActionButton"),
+    "Help": enabled("#help-scroll"),
+    "File dialog": enabled("#listing", "#file-name", "#select", "#cancel"),
+    "Folder dialog": enabled("#listing", "#select", "#cancel"),
+    "Plan": enabled("#plan-titles", "#plan-cancel"),
+    # Apply sits under the summary while the Poster panel shows, else beside it.
     "Preview, the Title of 40 videos on its last file": PREVIEW,
     "Preview, last row selected": PREVIEW,
-    "Match picker as tiles": (
-        "#picker-tile-0",
-        "#picker-tile-1",
-        "#picker-tile-type",
-        "#picker-typed",
+    "Match picker as tiles": enabled(
+        "#picker-tile-0", "#picker-tile-1", "#picker-tile-type", "#picker-typed"
     ),
-    "Match picker as a list": (
-        "#picker-choice-0",
-        "#picker-choice-1",
-        "#picker-type",
-        "#picker-typed",
+    "Match picker as a list": enabled(
+        "#picker-choice-0", "#picker-choice-1", "#picker-type", "#picker-typed"
     ),
-    "Apply confirm": ("#confirm-yes", "#confirm-no"),
-    "Applied": ("#undo", "#applied-summary ActionButton.-plain"),
-    "Logs": ("#log-lines",),
-    "Undo confirm": ("#confirm-yes", "#confirm-no"),
+    "Apply confirm": CONFIRM,
+    "Applied": enabled("#undo", "#new-batch", "#applied-scroll"),
+    "Logs": enabled("#log-lines"),
+    "Undo confirm": CONFIRM,
 }
-"""What each place must show: each selector matches a widget shown there."""
-REQUIRED["Queue, first Source selected"] = REQUIRED["Queue, last Source selected"]
+"""Each place's controls: each id, and whether it is enabled."""
+
+APPLY = {True: "#apply-under", False: "#apply"}
+"""The Apply button at the Preview, by whether the Poster panel shows."""

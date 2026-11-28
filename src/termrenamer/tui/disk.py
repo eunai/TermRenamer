@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,12 +27,15 @@ from termrenamer.tui.words import error_reason
 
 __all__ = [
     "Answer",
+    "ask",
+    "ask_later",
     "expand_user",
     "home_folder",
     "is_folder",
     "is_regular_file",
     "list_folder",
     "start_folder",
+    "status",
     "working_folder",
 ]
 
@@ -45,41 +48,62 @@ class Answer[T]:
     reason: str | None = None
 
 
-def _ask[T](question: Callable[[], T]) -> Answer[T]:
+FAILURES = (OSError, ValueError, RuntimeError)
+"""What a disk call can raise: the disk failed or refused, no path can be the text
+(a NUL character), or the system cannot say which folder is home."""
+
+
+def ask[T](question: Callable[[], T]) -> Answer[T]:
+    """``question``'s answer, or the reason the disk gave none. The file and folder
+    dialogs call into their package through this: the package asks the disk."""
     try:
         return Answer(question())
-    except (OSError, ValueError, RuntimeError) as exc:
+    except FAILURES as exc:
+        return Answer(reason=error_reason(exc))
+
+
+async def ask_later[T](question: Callable[[], Awaitable[T]]) -> Answer[T]:
+    """:func:`ask` for a question that is awaited, as the package's suggester is."""
+    try:
+        return Answer(await question())
+    except FAILURES as exc:
         return Answer(reason=error_reason(exc))
 
 
 def working_folder() -> Answer[Path]:
     """The working folder; a reason when it is gone (Apply may have removed it)."""
-    return _ask(Path.cwd)
+    return ask(Path.cwd)
 
 
 def home_folder() -> Answer[Path]:
     """The home folder; a reason when the system cannot say which it is."""
-    return _ask(Path.home)
+    return ask(Path.home)
 
 
 def is_folder(path: Path) -> Answer[bool]:
     """Whether ``path`` is a folder."""
-    return _ask(path.is_dir)
+    return ask(path.is_dir)
 
 
 def is_regular_file(path: Path) -> Answer[bool]:
     """Whether ``path`` is a file."""
-    return _ask(path.is_file)
+    return ask(path.is_file)
+
+
+def status(path: Path) -> Answer[os.stat_result]:
+    """What the disk holds for ``path``, as ``Path.stat`` gives it. pathlib reads an
+    error from here as "not a folder" and "not a file"; this keeps the reason."""
+    return ask(path.stat)
 
 
 def expand_user(path: Path) -> Answer[Path]:
     """``path`` with a leading ``~`` or ``~user`` made the home folder it names."""
-    return _ask(path.expanduser)
+    return ask(path.expanduser)
 
 
 def list_folder(folder: Path) -> Answer[tuple[Path, ...]]:
     """The entries of ``folder``, in the order the disk gives them."""
-    return _ask(lambda: tuple(folder.iterdir()))
+    return ask(lambda: tuple(folder.iterdir()))
 
 
 def start_folder() -> Path:

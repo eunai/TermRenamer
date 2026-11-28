@@ -57,7 +57,7 @@ class HelpView(Screen[None]):
     """
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll():
+        with VerticalScroll(id="help-scroll"):
             yield Static(help_markup(), id="help-body")
         yield Static(hints_markup(VIEW_HINTS["help"]), id="help-hints")
 

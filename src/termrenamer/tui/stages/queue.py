@@ -103,8 +103,8 @@ class QueueStage(StageView):
             yield Static("Nothing queued yet", classes="prompt-title")
             yield Static("Add your backup files or folders.", classes="prompt-text")
             with Center(), Horizontal(classes="buttons"):
-                yield ActionButton("a", "Add file", press_key="a")
-                yield ActionButton("f", "Add folder", press_key="f")
+                yield ActionButton("a", "Add file", press_key="a", id="queue-first-file")
+                yield ActionButton("f", "Add folder", press_key="f", id="queue-first-folder")
         with Vertical(id="queue-list"):
             with Center(), Vertical(id="queue-tree-box"):
                 yield QueueTree("Queue", id="source-tree")
