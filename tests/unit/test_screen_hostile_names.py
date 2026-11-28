@@ -236,6 +236,12 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
                 "Nothing has been renamed yet.",
             ],
         )
+        renamed = sorted(
+            (e for e in app.plan.entries if e.destination is not None), key=lambda e: e.source
+        )
+        stragglers = list(app.plan.stragglers)
+        assert len(renamed) == 2
+        assert len(stragglers) == 1
         await press(pilot, "y")
         await settle(pilot)
         assert app.stage is Stage.APPLIED
@@ -244,12 +250,29 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
             text(app, "#applied-list").splitlines(),
             [f"{video}  {backups}{sep}", "    not recognised: its name could not be read"],
         )
+        # Every entry that shows a path, whole, in any order. The log wraps an entry at
+        # the console's width, and a wrap at a space drops that space; a test's console
+        # is 80 columns, not the screen's width, so it is widened to hold each entry.
+        app.console.width = 1000
         await press(pilot, "l")
         assert isinstance(app.screen, LogsView)
         logged = text(app, "#log-lines").splitlines()
-        check("Logs, the queued entry", f"INFO termrenamer.tui: Queued {backups}." in logged, True)
-        skipped = f"INFO termrenamer.tui: skip {backups}{sep}{video}: not recognised"
-        check("Logs, the skipped entry", skipped in logged, True)
+        info = "INFO termrenamer.tui:"
+        check(
+            "Logs, each entry with a path",
+            sorted(entry for entry in logged if str(tmp_path) in entry),
+            sorted(
+                [
+                    f"{info} Queued {backups}.",
+                    f"{info} skip {backups}{sep}{video}: not recognised",
+                    *(f"{info} renamed {e.source} → {e.destination}: ok" for e in renamed),
+                    *(
+                        f"{info} Straggler renamed {s.source} → {s.destination}: ok"
+                        for s in stragglers
+                    ),
+                ]
+            ),
+        )
         await press(pilot, "escape")
         running = app.is_running
 

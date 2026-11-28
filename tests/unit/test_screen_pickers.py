@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -17,6 +18,7 @@ from textual import events
 from textual.widgets import Input
 from textual_fspicker import FileOpen, SelectDirectory
 from textual_fspicker.base_dialog import Dialog
+from textual_fspicker.parts import DirectoryNavigation
 
 from termrenamer.core.models import ScanMode
 from termrenamer.tui.views import SettingsView
@@ -571,3 +573,93 @@ async def test_a_suggestion_the_disk_answers_again_clears_the_reason(
 
     assert str(first) == f"This path cannot be used: {os.strerror(errno.EIO)}"
     assert not second
+
+
+def is_dir_as_python_3_14(path: Path, *, follow_symlinks: bool = True) -> bool:
+    """``Path.is_dir`` as Python 3.14 has it: any error asking the disk reads as "not a
+    folder"."""
+    try:
+        found = path.stat(follow_symlinks=follow_symlinks)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISDIR(found.st_mode)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod cannot refuse a folder on Windows")
+@pytest.mark.parametrize("key", ["a", "f"])
+@pytest.mark.parametrize("pathlib", ["this Python", "Python 3.14"])
+async def test_choosing_a_link_the_disk_then_refuses_to_follow_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, pathlib: str
+) -> None:
+    """A listed link to a folder, then the folder it leads into refuses to be looked
+    in, then the link is chosen: the dialog says why and stays on its folder, as
+    either pathlib reads the refusal."""
+    if pathlib == "Python 3.14":
+        monkeypatch.setattr(Path, "is_dir", is_dir_as_python_3_14)
+    start = (tmp_path / "Backups").resolve()
+    start.mkdir()
+    refused = tmp_path / "Refused"
+    (refused / "Night Ferry").mkdir(parents=True)
+    (start / "Night Ferry link").symlink_to(refused / "Night Ferry")
+    monkeypatch.chdir(start)
+    app = make_app()
+    try:
+        async with app.run_test(size=WIDE) as pilot:
+            await press(pilot, key)
+            await wait_for_listing(pilot)
+            listing = app.screen.query_one(DirectoryNavigation)
+            listing.focus()
+            names = [
+                listing.get_option_at_index(n).location.name  # type: ignore[attr-defined]
+                for n in range(listing.option_count)
+            ]
+            listing.highlighted = names.index("Night Ferry link")
+            refused.chmod(0o000)
+            await press(pilot, "enter")
+            await wait_for_listing(pilot)
+            said = str(app.screen.query_one(Dialog).border_subtitle or "")
+            typed = app.screen.query("#file-name")
+            name = typed.first(Input).value if typed else ""
+            await press(pilot, "escape")
+            running = app.is_running
+    finally:
+        refused.chmod(0o755)
+
+    assert said == f"This path cannot be used: {os.strerror(errno.EACCES)}"
+    assert name == ""
+    assert running
+
+
+async def test_a_reason_for_one_typed_name_is_not_said_for_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two names typed at once, the disk failing for the first only: the reason is the
+    first name's, so the dialog does not say it while the second is typed."""
+    start = (tmp_path / "Backups").resolve()
+    start.mkdir()
+    (start / "Harbour Lights S01E01.mkv").write_bytes(b"x")
+    monkeypatch.chdir(start)
+    exists = Path.exists
+
+    def failing(path: Path, *args: object, **kwargs: object) -> bool:
+        if path.name.startswith("Night"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return exists(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "exists", failing)
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        await press(pilot, "a")
+        await wait_for_listing(pilot)
+        field = app.screen.query_one(Input)
+        field.focus()
+        field.value = "Night Ferry.mkv"
+        field.value = "Harbour"
+        await wait_for_listing(pilot)
+        await pilot.pause()
+        said = app.screen.query_one(Dialog).border_subtitle
+        value = field.value
+        await press(pilot, "escape")
+
+    assert value == "Harbour"
+    assert not said

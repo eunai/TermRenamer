@@ -23,6 +23,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from textual_fspicker.parts import drive_navigation
+
 from termrenamer.tui.words import error_reason
 
 __all__ = [
@@ -33,7 +35,9 @@ __all__ = [
     "home_folder",
     "is_folder",
     "is_regular_file",
+    "list_drives",
     "list_folder",
+    "on_windows",
     "start_folder",
     "unreadable",
     "working_folder",
@@ -81,8 +85,12 @@ def home_folder() -> Answer[Path]:
 
 
 def is_folder(path: Path) -> Answer[bool]:
-    """Whether ``path`` is a folder."""
-    return ask(path.is_dir)
+    """Whether ``path`` is a folder. From Python 3.14 pathlib reads any error asking the
+    disk as "not a folder", so a "no" is asked again for its reason."""
+    answer = ask(path.is_dir)
+    if answer.value is False and (why := unreadable(path)) is not None:
+        return Answer(reason=why)
+    return answer
 
 
 def is_regular_file(path: Path) -> Answer[bool]:
@@ -101,6 +109,19 @@ def unreadable(path: Path) -> str | None:
     except FAILURES as exc:
         return error_reason(exc)
     return None
+
+
+def on_windows() -> bool:
+    """Whether the screen runs on Windows, where the dialogs list the drives."""
+    return sys.platform == "win32"
+
+
+def list_drives() -> Answer[tuple[str, ...]]:
+    """The drives the system has (Windows), as the dialogs' package lists them."""
+    # The package lists the drives with ``os.listdrives``, or its own stand-in before
+    # Python 3.12; it is looked up at each call, as a test gives drives of its own.
+    drives: Callable[[], list[str]] = drive_navigation.listdrives  # type: ignore[attr-defined]
+    return ask(lambda: tuple(drives()))
 
 
 def expand_user(path: Path) -> Answer[Path]:

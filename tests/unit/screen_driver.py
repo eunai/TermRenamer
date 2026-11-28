@@ -15,7 +15,8 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -24,6 +25,7 @@ from textual.pilot import Pilot
 from textual.widget import Widget
 from textual.widgets import Static
 from textual_fspicker import FileOpen, SelectDirectory
+from textual_fspicker.parts import drive_navigation
 
 from termrenamer.app_bootstrap import Settings, ThemeName
 from termrenamer.core.models import Candidate
@@ -424,3 +426,20 @@ def resolve_nul(monkeypatch: pytest.MonkeyPatch, how: str) -> None:
             return os.path.normpath(os.path.abspath(os.fspath(path)))
 
     monkeypatch.setattr(os.path, "realpath", as_on_windows)
+
+
+class _WindowsDrive:
+    """What the dialogs' drive list asks of a path, as Windows answers for drive C."""
+
+    @staticmethod
+    def of(_: object = "") -> SimpleNamespace:
+        drive = PureWindowsPath("C:\\")
+        return SimpleNamespace(drive=drive.drive, absolute=lambda: drive)
+
+
+def pretend_windows(monkeypatch: pytest.MonkeyPatch, drives: Callable[[], list[str]]) -> None:
+    """Run as on Windows, where the dialogs list the drives ``drives`` gives, each seen
+    as drive C; every other path stays this system's own."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(drive_navigation, "listdrives", drives)
+    monkeypatch.setattr(drive_navigation, "MakePath", _WindowsDrive)

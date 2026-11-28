@@ -10,7 +10,8 @@ the helper (``tui/disk.py``) and names each of these:
   out at run time counts, as the rule cannot read it);
 - ``__import__`` or ``import_module`` anywhere but as the function of a call with a
   fixed, allowed name: bound to another name, passed on, or imported by name;
-- an attribute named as one of those modules, as ``pathlib.os``;
+- an attribute named as one of those modules, as ``pathlib.os``, or such a name
+  imported from another module, as ``from platform import os``;
 - any use of the name ``open``;
 - an attribute named as one of the ticket's disk methods (``.resolve``, ``.exists``
   and the rest), on any receiver, called or not: ``r = p.resolve`` counts too.
@@ -96,11 +97,12 @@ def disk_uses(source: str) -> list[str]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             if _imports_banned(node.module):
                 found.add((node.lineno, f"from {node.module} import"))
-            found.update(
-                (node.lineno, f"from {node.module} import {alias.name}")
-                for alias in node.names
-                if alias.name in IMPORTERS
-            )
+            else:
+                found.update(
+                    (node.lineno, f"from {node.module} import {alias.name}")
+                    for alias in node.names
+                    if alias.name in IMPORTERS or alias.name in MODULES
+                )
         elif isinstance(node, ast.Name):
             if node.id == "open":
                 found.add((node.lineno, "open"))
@@ -165,6 +167,9 @@ def test_the_screen_code_asks_the_disk_only_through_the_helper() -> None:
         ("import sys", ["1: import sys"]),
         ("from sys import modules", ["1: from sys import"]),
         ("pathlib.os.listdir('.')", ["1: .os"]),
+        # A module another module holds, imported by name from it.
+        ("from platform import os as fs", ["1: from platform import os"]),
+        ("from pathlib import sys", ["1: from pathlib import sys"]),
         ("textual.app.sys", ["1: .sys"]),
         # ``open`` in any use.
         ("open('x')", ["1: open"]),
@@ -201,6 +206,7 @@ def test_the_rule_names_each_banned_binding_and_use(source: str, expected: list[
         "import builtins\nreader = builtins.open\nreader('x')",
         "import os as o\nf = o.scandir",
         "from importlib import import_module as load\nload('os').listdir('.')",
+        "from platform import os as fs\nfs.listdir('.')",
     ],
 )
 def test_no_alias_reaches_the_disk_past_the_rule(source: str) -> None:

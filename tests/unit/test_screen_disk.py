@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from textual_fspicker.parts import drive_navigation
 
 from termrenamer.tui import disk
 
@@ -40,7 +41,16 @@ def test_the_helper_names_each_function_the_test_drives() -> None:
     assert sorted(CALLS) == sorted(
         name
         for name in disk.__all__
-        if name not in {"Answer", "ask", "ask_later", "start_folder", "unreadable"}
+        if name
+        not in {
+            "Answer",
+            "ask",
+            "ask_later",
+            "list_drives",
+            "on_windows",
+            "start_folder",
+            "unreadable",
+        }
     )
 
 
@@ -143,3 +153,40 @@ def test_a_link_to_nothing_is_not_unreadable(tmp_path: Path) -> None:
     link = tmp_path / "Harbour Lights S01E01.mkv"
     link.symlink_to(tmp_path / "gone")
     assert disk.unreadable(link) is None
+
+
+def test_is_folder_gives_the_reason_a_python_3_14_no_hides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From Python 3.14 pathlib reads any error asking the disk as "not a folder"."""
+    folder = tmp_path / "Backups"
+    folder.mkdir()
+    refused = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(folder))
+
+    def failing(*_: object, **__: object) -> object:
+        raise refused
+
+    monkeypatch.setattr(Path, "is_dir", lambda *_, **__: False)
+    monkeypatch.setattr(Path, "stat", failing)
+    assert disk.is_folder(folder) == disk.Answer(reason=os.strerror(errno.EACCES))
+
+
+def test_is_folder_says_no_for_a_link_to_nothing(tmp_path: Path) -> None:
+    link = tmp_path / "Night Ferry"
+    if sys.platform == "win32":
+        pytest.skip("a link needs a privilege on Windows")
+    link.symlink_to(tmp_path / "gone")
+    assert disk.is_folder(link) == disk.Answer(False)
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+def test_list_drives_gives_the_reason_for_each_error(
+    error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raised, reason = ERRORS[error]
+
+    def failing() -> list[str]:
+        raise raised
+
+    monkeypatch.setattr(drive_navigation, "listdrives", failing, raising=False)
+    assert disk.list_drives() == disk.Answer(reason=reason)

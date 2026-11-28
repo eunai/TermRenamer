@@ -21,15 +21,12 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path, PureWindowsPath
-from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 from textual.pilot import Pilot
 from textual.widget import Widget
-from textual.widgets import Button, Input, OptionList, Switch, Tree
-from textual_fspicker import base_dialog
-from textual_fspicker.parts import drive_navigation
+from textual.widgets import Button, Input, OptionList, Static, Switch, Tree
 
 from termrenamer.core.models import Candidate
 from termrenamer.tui.app import TermRenamerApp
@@ -50,6 +47,7 @@ from .screen_driver import (
     make_app,
     marked_cell,
     press,
+    pretend_windows,
     settings,
     settle,
     until,
@@ -128,6 +126,29 @@ def selected_row_in_view(app: TermRenamerApp, widget: Widget) -> bool:
     return top <= line and line + lines <= top + rows
 
 
+def picker_selection_problems(app: TermRenamerApp, found: dict[str, Widget]) -> list[str]:
+    """In the Match picker, what is wrong with the shown selection: exactly one shown
+    row or tile is marked, and it is the picker's selected one (a row by its mark and
+    its highlight, a tile by its frame)."""
+    picker = app.screen
+    if not isinstance(picker, MatchPicker):
+        return []
+    rows = [w for w in found.values() if isinstance(w, ChoiceRow | PickerTile)]
+    marked = [f"#{w.id}" for w in rows if is_marked(w)]
+    selected = rows[picker._selected] if picker._selected < len(rows) else None  # noqa: SLF001
+    wanted = [] if selected is None else [f"#{selected.id}"]
+    return [] if marked == wanted else [f"Match picker marks {marked}, not {wanted}"]
+
+
+def is_marked(widget: Widget) -> bool:
+    if not widget.has_class("-selected"):
+        return False
+    if isinstance(widget, ChoiceRow):
+        mark = widget.query_one(".choice-mark", Static)
+        return str(mark.render().plain) == "▸"  # type: ignore[union-attr]
+    return True
+
+
 LISTS = (OptionList, Tree)
 """The widgets whose rows scroll: the selected row of each must be in view."""
 
@@ -166,6 +187,7 @@ def inventory_problems(app: TermRenamerApp, inventory: dict[str, bool]) -> list[
             problems.append(f"{name} not wholly on screen")
         elif isinstance(widget, LISTS) and not selected_row_in_view(app, widget):
             problems.append(f"{name} selection out of view")
+    problems += picker_selection_problems(app, found)
     return problems
 
 
@@ -410,15 +432,6 @@ APPLY = {True: "#apply-under", False: "#apply"}
 """The Apply button at the Preview, by whether the Poster panel shows."""
 
 
-class _WindowsDrive:
-    """What the drive list asks of a path, as Windows answers for drive C."""
-
-    @staticmethod
-    def of(_: object = "") -> SimpleNamespace:
-        drive = PureWindowsPath("C:\\")
-        return SimpleNamespace(drive=drive.drive, absolute=lambda: drive)
-
-
 @pytest.mark.parametrize(
     ("key", "dialog", "place"),
     [("a", FilePicker, "File dialog"), ("f", FolderPicker, "Folder dialog")],
@@ -428,11 +441,7 @@ async def test_the_dialogs_list_the_drives_on_windows(
 ) -> None:
     """On Windows the dialogs' package adds a list of drives: it is a control of the
     dialog, and on screen, at the smallest supported size."""
-    monkeypatch.setattr(base_dialog.sys, "platform", "win32")
-    # The drive list's module alone sees one Windows drive; the rest keeps real paths.
-    monkeypatch.setattr(drive_navigation.sys, "platform", "win32")
-    monkeypatch.setattr(drive_navigation, "listdrives", lambda: ["C:\\"])
-    monkeypatch.setattr(drive_navigation, "MakePath", _WindowsDrive)
+    pretend_windows(monkeypatch, lambda: ["C:\\"])
     monkeypatch.chdir(tmp_path)
     app = make_app()
     async with app.run_test(size=SIZES[0]) as pilot:

@@ -29,7 +29,7 @@ from textual_fspicker.parts import DirectoryNavigation
 from textual_fspicker.parts.directory_navigation import DirectoryEntry
 from textual_fspicker.parts.drive_navigation import DriveNavigation
 
-from .screen_driver import make_app, press
+from .screen_driver import make_app, press, pretend_windows
 
 WIDE = (200, 36)
 
@@ -44,6 +44,7 @@ ERRORS: dict[str, tuple[BaseException, str]] = {
 
 READ = "This folder cannot be read: {reason}"
 USE = "This path cannot be used: {reason}"
+DRIVES = "The drives cannot be listed: {reason}"
 ENTRY = "cannot be read: {reason}"
 """The end of the line for an entry the disk cannot read; the entry's name comes first."""
 
@@ -330,4 +331,35 @@ async def test_each_way_into_the_dialogs_says_why_and_keeps_the_rest(
 
     assert {case: wrong for case, wrong in found.items() if wrong} == {}
     assert len(found) == len(cases)
+    assert running
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+@pytest.mark.parametrize("key", ["a", "f"])
+async def test_a_drive_list_the_system_cannot_give_is_said_and_the_dialog_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, error: str
+) -> None:
+    """On Windows the dialogs list the drives as they open: when the system cannot list
+    them, the dialog opens on its folder all the same and says why."""
+    raised, reason = ERRORS[error]
+
+    def failing() -> list[str]:
+        raise raised
+
+    monkeypatch.chdir(backups(tmp_path))
+    pretend_windows(monkeypatch, failing)
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        await press(pilot, key)
+        await settled(pilot)
+        dialog = app.screen
+        said = error_line(app) if isinstance(dialog, FileOpen | SelectDirectory) else ""
+        shown = listed(app) if isinstance(dialog, FileOpen | SelectDirectory) else []
+        await press(pilot, "escape")
+        await settled(pilot)
+        running = app.is_running
+
+    assert isinstance(dialog, FileOpen if key == "a" else SelectDirectory)
+    assert said == DRIVES.format(reason=reason)
+    assert "Night Ferry" in shown
     assert running

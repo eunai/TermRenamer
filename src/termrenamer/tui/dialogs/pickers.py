@@ -30,6 +30,8 @@ from pathlib import Path
 
 from rich.cells import cell_len
 from textual import on, work
+from textual.app import ComposeResult
+from textual.containers import Horizontal
 from textual.content import Content
 from textual.dom import DOMNode
 from textual.message import Message
@@ -37,11 +39,12 @@ from textual.widget import Widget
 from textual.widgets import Button, Input, OptionList
 from textual.worker import Worker, get_current_worker
 from textual_fspicker import FileOpen, SelectDirectory
-from textual_fspicker.base_dialog import FileSystemPickerScreen
+from textual_fspicker.base_dialog import Dialog, FileSystemPickerScreen, InputBar
 from textual_fspicker.file_dialog import BaseFileDialog
-from textual_fspicker.parts import CurrentDirectory, DirectoryNavigation
+from textual_fspicker.parts import CurrentDirectory, DirectoryNavigation, drive_navigation
 from textual_fspicker.parts.directory_navigation import DirectoryEntry, DirectoryEntryStyling
-from textual_fspicker.parts.drive_navigation import DriveNavigation
+from textual_fspicker.parts.drive_navigation import DriveEntry, DriveNavigation
+from textual_fspicker.path_maker import MakePath
 from textual_fspicker.suggest_path import SuggestPath
 
 from termrenamer.tui import disk
@@ -240,6 +243,7 @@ _CANNOT_USE = "This path cannot be used: {reason}"
 is."""
 
 _CANNOT_READ = "This folder cannot be read: {reason}"
+_CANNOT_LIST_DRIVES = "The drives cannot be listed: {reason}"
 """What the dialogs' error line says when a folder cannot be listed."""
 
 _CANNOT_READ_ENTRY = "{name}{more} cannot be read: {reason}"
@@ -251,29 +255,41 @@ def _say(dialog: FileSystemPickerScreen, text: str) -> None:
     dialog._set_error(Content(text))  # type: ignore[arg-type]  # noqa: SLF001
 
 
-def _safe(widgets: Iterable[Widget], location: Path) -> Iterator[Widget]:
-    """``widgets`` from a dialog's compose, its folder listing and its current folder
-    swapped for the app's own, and its list of drives (Windows) named. The package's
-    own widgets were made at the top of the disk, which asks it nothing; the listing
-    for ``location`` is made here, through the guard: when the disk fails there, it
-    opens at the top of the disk and says why."""
+def _named(widgets: Iterable[Widget]) -> Iterator[Widget]:
+    """The package's header or input bar, its current folder swapped for the app's own
+    and its name field named."""
     for widget in widgets:
-        if type(widget) is DirectoryNavigation:
-            made = disk.ask(partial(_Listing, location))
-            listing = made.value or _Listing(_top(location))
-            if made.reason is not None:
-                listing.opening = _CANNOT_READ.format(reason=made.reason)
-            listing.id = "listing"
-            yield listing
-        elif isinstance(widget, DriveNavigation):
-            widget.id = "drive"
-            yield widget
-        elif type(widget) is CurrentDirectory:
+        if type(widget) is CurrentDirectory:
             yield _Folder(id="current-folder")
         else:
             if isinstance(widget, Input):
                 widget.id = "file-name"
             yield widget
+
+
+class _Drives(DriveNavigation):
+    """The package's list of drives (Windows), the drives listed through the guard: a
+    list the system cannot give leaves the list empty and is said with the first
+    listing."""
+
+    def __init__(self, location: Path) -> None:
+        # In place of the package's own start, which lists the drives unguarded.
+        OptionList.__init__(self, id="drive")
+        # The drive as the package names each listed one, so the two match.
+        make: type[MakePath] = drive_navigation.MakePath  # type: ignore[attr-defined]
+        self.set_reactive(DriveNavigation.drive, make.of(location).drive)
+        found = disk.list_drives()
+        self._entries = [DriveEntry(drive) for drive in found.value or ()]
+        self.unread: str | None = None
+        if found.reason is not None:
+            self.unread = _CANNOT_LIST_DRIVES.format(reason=found.reason)
+
+    def highlight_drive(self, drive: str) -> None:
+        """Highlight ``drive`` when it is listed. The package's own looks it up and
+        fails when it is not: a list the system could not give, or a folder on a
+        network share, which has no drive letter."""
+        ids = {option.id for option in self._options}
+        self.highlighted = self.get_option_index(drive.upper()) if drive.upper() in ids else None
 
 
 def _top(location: Path) -> Path:
@@ -301,15 +317,48 @@ class _Suggestions(SuggestPath):
 
     async def _get_suggestion(self, requester: DOMNode, value: str) -> None:
         await super()._get_suggestion(requester, value)
-        if self.failed is not None and self.failed[0] == value:
+        # Said only while that text is still the typed one: a lookup can end after the
+        # next text is typed.
+        typed = requester.value if isinstance(requester, Input) else value
+        if self.failed is not None and self.failed[0] == value == typed:
             requester.post_message(_Listing.Says(self.failed[1]))
 
 
 class _Guarded(FileSystemPickerScreen):
-    """What both dialogs share: their error line says what the listing says, and a
-    chosen drive goes through the guard."""
+    """What both dialogs share: the package's layout, built of the app's own parts in
+    place of the package's, each made through the guard; the error line says what the
+    listing says; and a chosen drive goes through the guard."""
 
     ERROR_PERMISSION_ERROR = _CANNOT_READ.format(reason="Permission denied")
+
+    def __init__(self, location: Path) -> None:
+        super().__init__(location)
+        self._start = location
+
+    def compose(self) -> ComposeResult:
+        """The package's layout, as its own compose builds it. The listing for the
+        folder the dialog opens in is made through the guard: when the disk fails
+        there, it opens at the top of the disk and says why; the drives (Windows) are
+        listed through it too."""
+        drives = _Drives(self._start) if disk.on_windows() else None
+        made = disk.ask(partial(_Listing, self._start))
+        listing = made.value or _Listing(_top(self._start))
+        listing.id = "listing"
+        if made.reason is not None:
+            listing.opening = _CANNOT_READ.format(reason=made.reason)
+        elif drives is not None:
+            listing.opening = drives.unread
+        with Dialog() as dialog:
+            dialog.border_title = self._title
+            yield from _named(self._header_area())
+            with Horizontal():
+                if drives is not None:
+                    yield drives
+                yield listing
+            with InputBar():
+                yield from _named(self._input_bar())
+                yield Button(self._label(self._select_button, "Select"), id="select")
+                yield Button(self._label(self._cancel_button, "Cancel"), id="cancel")
 
     @on(_Listing.Says)
     def _on_says(self, event: _Listing.Says) -> None:
@@ -336,12 +385,8 @@ class FilePicker(_Guarded, FileOpen):
     """
 
     def __init__(self, location: Path) -> None:
-        super().__init__(str(_top(location)))
-        self._start = location
+        super().__init__(location)
         self._suggest_path = _Suggestions()
-
-    def compose(self) -> Iterator[Widget]:
-        return _safe(super().compose(), self._start)
 
     @on(Input.Changed)
     def _typed(self, event: Input.Changed) -> None:
@@ -375,10 +420,3 @@ class FilePicker(_Guarded, FileOpen):
 
 class FolderPicker(_Guarded, SelectDirectory):
     """The folder dialog, opening at ``location``."""
-
-    def __init__(self, location: Path) -> None:
-        super().__init__(str(_top(location)))
-        self._start = location
-
-    def compose(self) -> Iterator[Widget]:
-        return _safe(super().compose(), self._start)
