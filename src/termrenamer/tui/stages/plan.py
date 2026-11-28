@@ -140,7 +140,11 @@ class PlanStage(TitleListStage):
                     yield Static("", id="plan-progress")
                     yield Static("", id="plan-provider")
                     yield ActionButton(
-                        "esc", "Cancel the Plan", press_key="escape", classes="-plain"
+                        "esc",
+                        "Cancel the Plan",
+                        press_key="escape",
+                        id="plan-cancel",
+                        classes="-plain",
                     )
         yield Static("", id="plan-strip")
 

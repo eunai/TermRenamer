@@ -84,7 +84,9 @@ class AppliedStage(StageView):
                 yield ActionButton(
                     "u", "Undo last Apply", press_key="u", id="undo", classes="-plain"
                 )
-                yield ActionButton("n", "New batch", press_key="n", classes="-plain")
+                yield ActionButton(
+                    "n", "New batch", press_key="n", id="new-batch", classes="-plain"
+                )
             with Vertical(id="applied-files"):
                 yield Static("", id="applied-heading")
                 with VerticalScroll(id="applied-scroll"):

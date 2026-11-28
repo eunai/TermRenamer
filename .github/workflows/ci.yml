@@ -1,9 +1,21 @@
 name: CI
 
+# A push to the trunk branch or to a work branch runs the checks, so a ticket branch
+# has a green run before it is merged. Each pull request runs them too, on the commit
+# GitHub makes by merging it into its base branch; so a work branch with an open pull
+# request runs them twice for one pushed commit.
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "feature/**"
+      - "feat/**"
+      - "fix/**"
+      - "bugfix/**"
+      - "hotfix/**"
+      - "chore/**"
+      - "release/**"
 
 permissions:
   contents: read

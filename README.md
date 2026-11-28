@@ -59,7 +59,7 @@ You need [uv](https://docs.astral.sh/uv/) and an API key from at least one
 Provider: [TMDB](https://www.themoviedb.org/settings/api) (TV and films),
 TheTVDB (TV) or OMDb (films). Any one is enough. TermRenamer needs Python 3.13
 or newer. uv picks a matching Python and, by default, downloads one when your
-machine has none.
+machine has none. The screen needs a terminal of at least 90 columns by 28 rows.
 
 ```bash
 uv tool install git+https://github.com/eunai/TermRenamer
@@ -339,6 +339,8 @@ Apply and Undo confirms, the Match picker, the file and folder dialogs).
 
 ## Known limitations
 
+- The smallest supported screen is 90 columns by 28 rows. On a smaller one,
+  buttons and rows may fall off the screen, and the app does not say so.
 - `TERMRENAMER_LOG_FILE` has no effect yet
   ([#4](https://github.com/eunai/TermRenamer/issues/4)).
 - A terminal that draws neither Sixel nor Kitty images has no Posters and no

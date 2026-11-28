@@ -160,3 +160,37 @@ async def test_a_destination_root_with_a_nul_character_from_the_settings_file_bu
         f"The TV Destination root {tmp_path}{os.sep}bad␀root cannot be used: "
         "a path cannot hold a NUL character. No Plan was built."
     )
+
+
+@pytest.mark.parametrize("key", ["a", "f"])
+async def test_a_gone_working_folder_and_an_unknown_home_still_open_the_dialog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """Apply may remove the working folder, and a system may not know the person's home
+    folder: the dialog opens at the top of the disk in place of ending the app."""
+
+    def gone() -> Path:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+
+    def unknown() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    app = make_app()
+    async with app.run_test(size=SIZE) as pilot:
+        monkeypatch.setattr(Path, "cwd", gone)
+        # Windows asks for the working folder to make a path with no drive whole.
+        monkeypatch.setattr(os, "getcwd", gone)
+        monkeypatch.setattr(Path, "home", unknown)
+        await press(pilot, key)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        dialog = type(app.screen).__name__
+        start = app.screen._start  # type: ignore[attr-defined]  # noqa: SLF001
+        await press(pilot, "escape")
+        running = app.is_running
+
+    assert dialog == ("FilePicker" if key == "a" else "FolderPicker")
+    # A whole path: on Windows a drive and its root, never a bare separator.
+    assert start.is_absolute()
+    assert start == Path(start.anchor)
+    assert running

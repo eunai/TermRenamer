@@ -27,10 +27,11 @@ from termrenamer.app_bootstrap import ThemeName
 from termrenamer.core.models import ScanMode
 from termrenamer.core.policies import NameTakenPolicy
 from termrenamer.session_settings import SessionSettings
+from termrenamer.tui import disk
 from termrenamer.tui.keys import VIEW_HINTS
 from termrenamer.tui.widgets.action_button import ActionButton
 from termrenamer.tui.widgets.footer import hints_markup
-from termrenamer.tui.words import NO_NUL, NUL, error_reason, folder_text, mode_label, path_shown
+from termrenamer.tui.words import NO_NUL, NUL, folder_text, mode_label, path_shown
 from termrenamer.util.errors import ValidationError
 
 _ROOTS = {"tv-root": ScanMode.TV, "film-root": ScanMode.FILM}
@@ -103,14 +104,14 @@ class SettingsView(Screen[None]):
         width: 76;
         max-width: 100%;
         height: 1fr;
-        padding: 2 2 0 2;
+        padding: 1 2 0 2;
     }
     SettingsView #settings-title {
         text-style: bold;
     }
     SettingsView #settings-intro {
         color: $tr-dim;
-        margin-bottom: 2;
+        margin-bottom: 1;
     }
     SettingsView .setting-row {
         height: 1;
@@ -339,11 +340,13 @@ class SettingsView(Screen[None]):
         if NUL in text:
             self._refuse_root(mode, text, NO_NUL)
             return
-        try:
-            root = Path(text).expanduser() if text else None
-        except (RuntimeError, OSError) as exc:
-            self._refuse_root(mode, text, error_reason(exc))
-            return
+        root: Path | None = None
+        if text:
+            expanded = disk.expand_user(Path(text))
+            if expanded.reason is not None:
+                self._refuse_root(mode, text, expanded.reason)
+                return
+            root = expanded.value
         try:
             changed = self._owner.set_destination_root(mode, root)
         except ValidationError as exc:

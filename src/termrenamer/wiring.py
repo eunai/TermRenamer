@@ -64,7 +64,7 @@ class PlanningWiring:
             for mode in ScanMode
         }
 
-    def resolve(
+    def lookup(
         self, *, mode: ScanMode, provider_id: str, cancel: CancelSignal | None = None
     ) -> TvLookup | FilmLookup:
         """Return one build's lookup for ``mode`` through ``provider_id``, over the cache;

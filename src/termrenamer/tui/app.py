@@ -55,7 +55,7 @@ from termrenamer.core.progress import PlanEvent
 from termrenamer.core.queue import SourceQueue
 from termrenamer.core.undo import undo_apply
 from termrenamer.session_settings import SessionSettings, locked_message
-from termrenamer.tui import keys
+from termrenamer.tui import disk, keys
 from termrenamer.tui.dialogs import ApplyConfirm, FilePicker, FolderPicker, UndoConfirm
 from termrenamer.tui.dialogs.match_picker import MatchPicker, Picked, candidate_text, picker_choices
 from termrenamer.tui.log_book import LogBook, LogBookHandler
@@ -112,15 +112,6 @@ their keys out."""
 _REFUSED_WHILE_UNDOING = frozenset({"undo", "new_batch"})
 """The actions that refuse while an Undo runs: each checks it, and the footer leaves
 their keys out."""
-
-
-def _start_folder() -> Path:
-    """The folder the file and folder dialogs open in: the working folder, or the home
-    folder when the working folder is gone (Apply may have removed it)."""
-    try:
-        return Path.cwd()
-    except OSError:
-        return Path.home()
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,11 +385,11 @@ class TermRenamerApp(App[None]):
 
     def action_add_file(self) -> None:
         """Open the file dialog; the picked file is queued, Escape changes nothing."""
-        self.push_screen(FilePicker(_start_folder()), self._source_picked)
+        self.push_screen(FilePicker(disk.start_folder()), self._source_picked)
 
     def action_add_folder(self) -> None:
         """Open the folder dialog; the picked folder is queued, Escape changes nothing."""
-        self.push_screen(FolderPicker(_start_folder()), self._source_picked)
+        self.push_screen(FolderPicker(disk.start_folder()), self._source_picked)
 
     def _source_picked(self, path: Path | None) -> None:
         if path is None or self.stage is not Stage.QUEUE:
@@ -460,7 +451,7 @@ class TermRenamerApp(App[None]):
             self.post_message(BuildProgress(event, cancel))
 
         try:
-            lookup = self._wiring.resolve(
+            lookup = self._wiring.lookup(
                 mode=options.mode, provider_id=options.provider_id, cancel=cancel
             )
             build = plan_queue(sources, options, lookup, listener=post, cancel=cancel)
@@ -598,7 +589,7 @@ class TermRenamerApp(App[None]):
             if mode is ScanMode.FILM and title.year is not None:
                 typed = f"{title.name} {title.year}"
         try:
-            lookup = self._wiring.resolve(mode=mode, provider_id=plan.options.provider_id)
+            lookup = self._wiring.lookup(mode=mode, provider_id=plan.options.provider_id)
         except ValidationError as exc:
             self.say(str(exc), MessageKind.ERROR)
             return

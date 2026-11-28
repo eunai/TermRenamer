@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -16,6 +17,8 @@ import pytest
 from textual import events
 from textual.widgets import Input
 from textual_fspicker import FileOpen, SelectDirectory
+from textual_fspicker.base_dialog import Dialog
+from textual_fspicker.parts import DirectoryNavigation
 
 from termrenamer.core.models import ScanMode
 from termrenamer.tui.views import SettingsView
@@ -284,8 +287,15 @@ async def test_a_folder_that_lists_but_cannot_be_entered_says_why_in_the_folder_
 
 @pytest.mark.parametrize(("key", "kind"), [("a", FileOpen), ("f", SelectDirectory)])
 @pytest.mark.parametrize("call", ["is_dir", "resolve"])
+# A refused permission too: the package reads it as "not a folder" by itself.
+@pytest.mark.parametrize("number", [errno.EIO, errno.EACCES])
 async def test_choosing_a_listed_folder_the_disk_cannot_answer_for_says_why_and_keeps_the_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, kind: type, call: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    kind: type,
+    call: str,
+    number: int,
 ) -> None:
     """Enter on a listed folder checks it on the disk; when the disk fails there, the
     dialog stays open on its folder and says why, and the queue stays."""
@@ -299,7 +309,7 @@ async def test_choosing_a_listed_folder_the_disk_cannot_answer_for_says_why_and_
 
     def failing(path: Path, *args: object, **kwargs: object) -> object:
         if path.name == "Inside":
-            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            raise OSError(number, os.strerror(number), str(path))
         return real(path, *args, **kwargs)
 
     app = make_app()
@@ -319,7 +329,7 @@ async def test_choosing_a_listed_folder_the_disk_cannot_answer_for_says_why_and_
         running = app.is_running
 
     assert isinstance(dialog, kind)
-    assert f"This path cannot be used: {os.strerror(errno.EIO)}" in text
+    assert f"This path cannot be used: {os.strerror(number)}" in text
     # Still on its own folder (the folder dialog cuts a long one from the left).
     assert f"{os.sep}Start " in text
     assert running
@@ -489,3 +499,167 @@ async def test_a_typed_path_with_a_nul_character_gets_no_suggestion_and_keeps_th
     assert isinstance(dialog, FileOpen)
     assert value == typed
     assert sources == (queued.resolve(),)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod cannot refuse a folder on Windows")
+@pytest.mark.parametrize("key", ["a", "f"])
+async def test_a_link_the_disk_refuses_to_follow_is_named_and_its_neighbours_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """A link into a folder that refuses to be looked in: the disk cannot say what the
+    link is, so it is left out and named on the error line; the readable folders and
+    files beside it stay listed, as in v0.2.0."""
+    start = (tmp_path / "Backups").resolve()
+    (start / "Harbour Lights").mkdir(parents=True)
+    (start / "Harbour Lights S01E01.mkv").write_bytes(b"x")
+    refused = tmp_path / "Refused"
+    (refused / "Night Ferry").mkdir(parents=True)
+    (start / "Night Ferry link").symlink_to(refused / "Night Ferry")
+    monkeypatch.chdir(start)
+    app = make_app()
+    refused.chmod(0o000)
+    try:
+        async with app.run_test(size=WIDE) as pilot:
+            await press(pilot, key)
+            await wait_for_listing(pilot)
+            text = screen_text(app)
+            await press(pilot, "escape")
+            running = app.is_running
+    finally:
+        refused.chmod(0o755)
+
+    assert f"Night Ferry link cannot be read: {os.strerror(errno.EACCES)}" in text
+    assert "Harbour Lights" in text
+    if key == "a":
+        assert "Harbour Lights S01E01.mkv" in text
+    assert running
+
+
+async def test_a_suggestion_the_disk_answers_again_clears_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk fails once while the name is typed, so the dialog says why; typed again
+    once the disk answers, the name gets its suggestion and the reason goes."""
+    start = (tmp_path / "Backups").resolve()
+    start.mkdir()
+    (start / "Harbour Lights S01E01.mkv").write_bytes(b"x")
+    monkeypatch.chdir(start)
+    exists = Path.exists
+    failing = [True]
+
+    def flaky(path: Path, *args: object, **kwargs: object) -> bool:
+        if failing[0] and path.name.startswith("Harbour"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return exists(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "exists", flaky)
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        await press(pilot, "a")
+        await wait_for_listing(pilot)
+        field = app.screen.query_one(Input)
+        field.focus()
+        field.value = "Harbour"
+        await wait_for_listing(pilot)
+        first = app.screen.query_one(Dialog).border_subtitle
+        field.value = ""
+        failing[0] = False
+        await wait_for_listing(pilot)
+        field.value = "Harbour"
+        await wait_for_listing(pilot)
+        await pilot.pause()
+        second = app.screen.query_one(Dialog).border_subtitle
+        await press(pilot, "escape")
+
+    assert str(first) == f"This path cannot be used: {os.strerror(errno.EIO)}"
+    assert not second
+
+
+def is_dir_as_python_3_14(path: Path, *, follow_symlinks: bool = True) -> bool:
+    """``Path.is_dir`` as Python 3.14 has it: any error asking the disk reads as "not a
+    folder"."""
+    try:
+        found = path.stat(follow_symlinks=follow_symlinks)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISDIR(found.st_mode)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod cannot refuse a folder on Windows")
+@pytest.mark.parametrize("key", ["a", "f"])
+@pytest.mark.parametrize("pathlib", ["this Python", "Python 3.14"])
+async def test_choosing_a_link_the_disk_then_refuses_to_follow_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, pathlib: str
+) -> None:
+    """A listed link to a folder, then the folder it leads into refuses to be looked
+    in, then the link is chosen: the dialog says why and stays on its folder, as
+    either pathlib reads the refusal."""
+    if pathlib == "Python 3.14":
+        monkeypatch.setattr(Path, "is_dir", is_dir_as_python_3_14)
+    start = (tmp_path / "Backups").resolve()
+    start.mkdir()
+    refused = tmp_path / "Refused"
+    (refused / "Night Ferry").mkdir(parents=True)
+    (start / "Night Ferry link").symlink_to(refused / "Night Ferry")
+    monkeypatch.chdir(start)
+    app = make_app()
+    try:
+        async with app.run_test(size=WIDE) as pilot:
+            await press(pilot, key)
+            await wait_for_listing(pilot)
+            listing = app.screen.query_one(DirectoryNavigation)
+            listing.focus()
+            names = [
+                listing.get_option_at_index(n).location.name  # type: ignore[attr-defined]
+                for n in range(listing.option_count)
+            ]
+            listing.highlighted = names.index("Night Ferry link")
+            refused.chmod(0o000)
+            await press(pilot, "enter")
+            await wait_for_listing(pilot)
+            said = str(app.screen.query_one(Dialog).border_subtitle or "")
+            typed = app.screen.query("#file-name")
+            name = typed.first(Input).value if typed else ""
+            await press(pilot, "escape")
+            running = app.is_running
+    finally:
+        refused.chmod(0o755)
+
+    assert said == f"This path cannot be used: {os.strerror(errno.EACCES)}"
+    assert name == ""
+    assert running
+
+
+async def test_a_reason_for_one_typed_name_is_not_said_for_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two names typed at once, the disk failing for the first only: the reason is the
+    first name's, so the dialog does not say it while the second is typed."""
+    start = (tmp_path / "Backups").resolve()
+    start.mkdir()
+    (start / "Harbour Lights S01E01.mkv").write_bytes(b"x")
+    monkeypatch.chdir(start)
+    exists = Path.exists
+
+    def failing(path: Path, *args: object, **kwargs: object) -> bool:
+        if path.name.startswith("Night"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return exists(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "exists", failing)
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        await press(pilot, "a")
+        await wait_for_listing(pilot)
+        field = app.screen.query_one(Input)
+        field.focus()
+        field.value = "Night Ferry.mkv"
+        field.value = "Harbour"
+        await wait_for_listing(pilot)
+        await pilot.pause()
+        said = app.screen.query_one(Dialog).border_subtitle
+        value = field.value
+        await press(pilot, "escape")
+
+    assert value == "Harbour"
+    assert not said

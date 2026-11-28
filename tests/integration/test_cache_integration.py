@@ -95,7 +95,7 @@ def _wiring(tmp_path: Path, recorder: Recorder, *, cache: bool = True) -> Planni
 
 def _build(wiring: PlanningWiring, roots: list[Path], *, mode: ScanMode, provider_id: str) -> Plan:
     """Build one Plan the way the app does: one lookup for every Source of the build."""
-    lookup: TvLookup | FilmLookup = wiring.resolve(mode=mode, provider_id=provider_id)
+    lookup: TvLookup | FilmLookup = wiring.lookup(mode=mode, provider_id=provider_id)
     options = PlanOptions(
         mode=mode,
         provider_id=provider_id,
