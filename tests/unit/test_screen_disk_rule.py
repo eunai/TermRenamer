@@ -1,7 +1,18 @@
 """Every disk call in the screen code goes through the one guarded helper.
 
-The rule reads the syntax tree of each file under ``src/termrenamer/tui/`` except the
-helper (``tui/disk.py``) and names each disk call it finds. Calls into
+The rule bans the bindings a disk call needs, not each call, so no alias can get
+round it. It reads the syntax tree of each file under ``src/termrenamer/tui/`` except
+the helper (``tui/disk.py``) and names each of these:
+
+- an import of ``os``, ``shutil``, ``builtins``, ``glob``, ``io``, ``tempfile`` or
+  ``fnmatch``, in any form: ``import x``, ``import x as y``, ``from x import ...``, or
+  a call of ``__import__`` or ``import_module`` (any name it is given counts, as the
+  rule cannot read a name worked out at run time);
+- any use of the name ``open``;
+- an attribute named as one of the ticket's disk methods (``.resolve``, ``.exists``
+  and the rest), on any receiver, called or not: ``r = p.resolve`` counts too.
+
+``pathlib.Path`` and ``PurePath`` stay importable for values and types. Calls into
 ``termrenamer.core`` and ``termrenamer.persistence`` are not counted: they run in
 guarded workers and have their own tests.
 """
@@ -15,6 +26,9 @@ import pytest
 
 TUI = Path(__file__).resolve().parents[2] / "src" / "termrenamer" / "tui"
 HELPER = TUI / "disk.py"
+
+MODULES = frozenset({"os", "shutil", "builtins", "glob", "io", "tempfile", "fnmatch"})
+"""The modules the screen code may not bind: each holds a way to the disk."""
 
 DISK_METHODS = frozenset(
     {
@@ -40,88 +54,50 @@ DISK_METHODS = frozenset(
         "cwd",
     }
 )
-"""A call of one of these, as an attribute (``path.stat()``, ``Path.cwd()``), is a disk
-call."""
+"""An attribute of one of these names, on any receiver, is a disk call."""
 
-OS_NAMES = frozenset({"scandir", "listdir", "stat", "lstat", "getcwd"})
-"""The ``os`` functions that ask the disk; ``os.path`` and ``shutil`` count whole."""
+IMPORTERS = frozenset({"__import__", "import_module"})
 
 
-def disk_calls(source: str) -> list[str]:
-    """Each disk call in ``source``, as ``<line>: <what>``.
+def _imports_banned(name: str) -> bool:
+    return name.split(".")[0] in MODULES
 
-    A name bound to ``os``, ``os.path``, ``shutil``, ``builtins`` or ``io`` by an import
-    or by a plain assignment (``fs = os``) counts as that module."""
-    tree = ast.parse(source)
-    os_names: set[str] = set()  # names bound to ``os``
-    modules: set[str] = set()  # names bound to ``os.path`` or ``shutil``
-    opens: set[str] = set()  # names bound to ``builtins`` or ``io``
-    functions: set[str] = set()  # names bound to one of their functions, or to ``open``
-    found: list[tuple[int, str]] = []
 
-    for node in ast.walk(tree):
+def disk_uses(source: str) -> list[str]:
+    """Each banned binding or use in ``source``, as ``<line>: <what>``."""
+    found: set[tuple[int, str]] = set()
+    for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                bound = alias.asname or alias.name.split(".")[0]
-                if alias.name == "os":
-                    os_names.add(bound)
-                elif alias.name in {"builtins", "io"}:
-                    opens.add(bound)
-                elif alias.name in {"os.path", "shutil"} or alias.name.startswith("shutil."):
-                    if alias.asname:
-                        modules.add(alias.asname)
-                    elif alias.name == "os.path":
-                        os_names.add("os")
-                    else:
-                        modules.add("shutil")
-                    found.append((node.lineno, f"import {alias.name}"))
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            module = node.module
-            for alias in node.names:
-                if (
-                    module in {"os.path", "shutil", "posixpath", "ntpath"}
-                    or (module == "os" and alias.name in OS_NAMES | {"path"})
-                    or (module in {"builtins", "io"} and alias.name == "open")
-                ):
-                    bound = alias.asname or alias.name
-                    (modules if alias.name == "path" else functions).add(bound)
-                    found.append((node.lineno, f"from {module} import {alias.name}"))
-
-    # A plain assignment of a tracked name binds its target to the same thing.
-    for _ in range(3):
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)):
-                continue
-            if node.value.id == "open":
-                functions.update(t.id for t in node.targets if isinstance(t, ast.Name))
-            for names in (os_names, modules, opens, functions):
-                if node.value.id in names:
-                    names.update(t.id for t in node.targets if isinstance(t, ast.Name))
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+            found.update(
+                (node.lineno, f"import {alias.name}")
+                for alias in node.names
+                if _imports_banned(alias.name)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module is not None and _imports_banned(node.module):
+                found.add((node.lineno, f"from {node.module} import"))
+        elif isinstance(node, ast.Call):
             func = node.func
-            if isinstance(func, ast.Attribute) and func.attr in DISK_METHODS:
-                found.append((node.lineno, f".{func.attr}()"))
-            elif isinstance(func, ast.Name) and func.id == "open":
-                found.append((node.lineno, "open()"))
-            elif (
-                isinstance(func, ast.Attribute)
-                and func.attr == "open"
-                and isinstance(func.value, ast.Name)
-                and func.value.id in opens
-            ):
-                found.append((node.lineno, f"{func.value.id}.open()"))
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            name = node.value.id
-            if name in os_names and (node.attr in OS_NAMES or node.attr == "path"):
-                found.append((node.lineno, f"os.{node.attr}"))
-            elif name in modules:
-                found.append((node.lineno, f"{name}.{node.attr}"))
-        elif isinstance(node, ast.Name) and node.id in functions and isinstance(node.ctx, ast.Load):
-            found.append((node.lineno, node.id))
-
-    return [f"{line}: {what}" for line, what in sorted(set(found))]
+            called = (
+                func.id
+                if isinstance(func, ast.Name)
+                else func.attr
+                if isinstance(func, ast.Attribute)
+                else None
+            )
+            if called in IMPORTERS:
+                first = node.args[0] if node.args else None
+                if not (
+                    isinstance(first, ast.Constant)
+                    and isinstance(first.value, str)
+                    and not _imports_banned(first.value)
+                ):
+                    found.add((node.lineno, f"{called}()"))
+        if isinstance(node, ast.Name) and node.id == "open":
+            found.add((node.lineno, "open"))
+        elif isinstance(node, ast.Attribute) and node.attr in DISK_METHODS:
+            found.add((node.lineno, f".{node.attr}"))
+    return [f"{line}: {what}" for line, what in sorted(found)]
 
 
 def screen_files() -> list[Path]:
@@ -131,9 +107,9 @@ def screen_files() -> list[Path]:
 def test_the_screen_code_asks_the_disk_only_through_the_helper() -> None:
     assert HELPER.is_file()
     found = {
-        str(path.relative_to(TUI)): calls
+        str(path.relative_to(TUI)): uses
         for path in screen_files()
-        if (calls := disk_calls(path.read_text(encoding="utf-8")))
+        if (uses := disk_uses(path.read_text(encoding="utf-8")))
     }
     assert found == {}
 
@@ -141,38 +117,57 @@ def test_the_screen_code_asks_the_disk_only_through_the_helper() -> None:
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        ("Path('x').resolve()", ["1: .resolve()"]),
-        ("Path.cwd()", ["1: .cwd()"]),
-        ("Path.home()", ["1: .home()"]),
-        ("folder.iterdir()", ["1: .iterdir()"]),
-        ("folder.rglob('*')", ["1: .rglob()"]),
-        ("path.read_text()", ["1: .read_text()"]),
-        ("source.rename(target)", ["1: .rename()"]),
-        ("open('x')", ["1: open()"]),
-        ("import builtins\nbuiltins.open('x')", ["2: builtins.open()"]),
-        ("import os\nos.scandir('.')", ["2: os.scandir"]),
-        ("import os\nos.getcwd()", ["2: os.getcwd"]),
-        ("import os\nos.path.isdir('.')", ["2: os.path"]),
-        ("import os as system\nsystem.listdir('.')", ["2: os.listdir"]),
-        (
-            "import os.path\nos.path.exists('.')",
-            ["1: import os.path", "2: .exists()", "2: os.path"],
-        ),
-        ("from os import stat\nstat('.')", ["1: from os import stat", "2: stat"]),
-        ("from os.path import isdir\nisdir('.')", ["1: from os.path import isdir", "2: isdir"]),
-        ("import shutil\nshutil.move('a', 'b')", ["1: import shutil", "2: shutil.move"]),
-        ("from shutil import rmtree\nrmtree('a')", ["1: from shutil import rmtree", "2: rmtree"]),
-        ("import builtins as b\nb.open('x')", ["2: b.open()"]),
-        ("import io\nio.open('x')", ["2: io.open()"]),
-        ("reader = open\nreader('x')", ["2: reader"]),
-        ("import os\nfs = os\nfs.listdir('.')", ["3: os.listdir"]),
-        ("import shutil\ncopy = shutil\ncopy.move('a', 'b')", ["1: import shutil", "3: copy.move"]),
-        ("from os import path as p\np.isdir('.')", ["1: from os import path", "2: p.isdir"]),
-        ("import os\nos.sep", []),
-        ("import os\nos.environ.get('X')", []),
+        # Each module, in each form of import.
+        *[(f"import {name}", [f"1: import {name}"]) for name in sorted(MODULES)],
+        ("import os.path", ["1: import os.path"]),
+        ("import os as system", ["1: import os"]),
+        ("import builtins as b", ["1: import builtins"]),
+        ("from os import sep", ["1: from os import"]),
+        ("from os.path import join", ["1: from os.path import"]),
+        ("from shutil import move as m", ["1: from shutil import"]),
+        ("from io import StringIO", ["1: from io import"]),
+        ("from glob import glob", ["1: from glob import"]),
+        ("__import__('os')", ["1: __import__()"]),
+        ("__import__('shutil.copy')", ["1: __import__()"]),
+        ("importlib.import_module('tempfile')", ["1: import_module()"]),
+        ("import_module('fnmatch')", ["1: import_module()"]),
+        ("import_module(name)", ["1: import_module()"]),
+        # ``open`` in any use.
+        ("open('x')", ["1: open"]),
+        ("reader = open", ["1: open"]),
+        ("call(open)", ["1: open"]),
+        # A disk method on any receiver, called or not.
+        ("Path('x').resolve()", ["1: .resolve"]),
+        ("r = p.resolve", ["1: .resolve"]),
+        ("Path.cwd()", ["1: .cwd"]),
+        ("Path.home", ["1: .home"]),
+        ("folder.iterdir()", ["1: .iterdir"]),
+        ("folder.rglob('*')", ["1: .rglob"]),
+        ("path.read_text()", ["1: .read_text"]),
+        ("source.rename(target)", ["1: .rename"]),
+        ("fs.listdir", []),
+        # What the screen may still do.
+        ("from pathlib import Path, PurePath", []),
+        ("import importlib", []),
+        ("importlib.import_module('textual.widgets')", []),
         ("Path('a') / 'b'", []),
         ("path.name, path.parent, path.suffix", []),
+        ("from termrenamer.tui import disk\ndisk.is_folder(p)", []),
+        ("from .disk import sep", []),
     ],
 )
-def test_the_rule_names_each_kind_of_disk_call(source: str, expected: list[str]) -> None:
-    assert disk_calls(source) == expected
+def test_the_rule_names_each_banned_binding_and_use(source: str, expected: list[str]) -> None:
+    assert disk_uses(source) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nfs: object = os\nfs.listdir('.')",
+        "import builtins\nreader = builtins.open\nreader('x')",
+        "import os as o\nf = o.scandir",
+    ],
+)
+def test_no_alias_reaches_the_disk_past_the_rule(source: str) -> None:
+    """An alias needs its module bound first, and that binding is what fails."""
+    assert disk_uses(source)[0] == f"1: import {source.split()[1]}"

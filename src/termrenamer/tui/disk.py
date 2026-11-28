@@ -9,10 +9,16 @@ call out of the screen code.
 
 Calls into ``termrenamer.core`` and ``termrenamer.persistence`` do not go through here:
 they run in guarded workers and have their own tests.
+
+The rule bans every binding of ``os`` and the other modules that reach the disk in
+the screen code, so what the screen needs from them is here. It re-exports none of
+their names: the screen needs none today.
 """
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +32,7 @@ __all__ = [
     "is_folder",
     "is_regular_file",
     "list_folder",
+    "start_folder",
     "working_folder",
 ]
 
@@ -73,3 +80,15 @@ def expand_user(path: Path) -> Answer[Path]:
 def list_folder(folder: Path) -> Answer[tuple[Path, ...]]:
     """The entries of ``folder``, in the order the disk gives them."""
     return _ask(lambda: tuple(folder.iterdir()))
+
+
+def start_folder() -> Path:
+    """The folder the file and folder dialogs open in: the working folder, or the home
+    folder when the working folder is gone (Apply may have removed it), or the top of
+    the disk Python runs from when the system cannot say which folder is home. On
+    Windows that top has its drive, as a path with no drive needs the working folder
+    to be whole."""
+    for answer in (working_folder(), home_folder()):
+        if answer.value is not None:
+            return answer.value
+    return Path(Path(sys.executable).anchor or os.sep)

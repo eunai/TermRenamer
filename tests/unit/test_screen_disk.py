@@ -36,7 +36,9 @@ ERRORS: dict[str, tuple[BaseException, str]] = {
 
 
 def test_the_helper_names_each_function_the_test_drives() -> None:
-    assert sorted(CALLS) == sorted(name for name in disk.__all__ if name != "Answer")
+    assert sorted(CALLS) == sorted(
+        name for name in disk.__all__ if name not in {"Answer", "start_folder"}
+    )
 
 
 @pytest.mark.parametrize("error", sorted(ERRORS))
@@ -71,3 +73,34 @@ def test_the_answers_when_the_disk_answers(tmp_path: Path) -> None:
     # The system's own words: Windows gives its own text for a missing folder.
     assert gone.value is None
     assert gone.reason
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+def test_the_start_folder_is_the_top_of_the_disk_when_no_folder_answers(
+    error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raised, _ = ERRORS[error]
+
+    def failing(*_: object, **__: object) -> object:
+        raise raised
+
+    for method in ("cwd", "home"):
+        monkeypatch.setattr(Path, method, failing)
+    # Windows asks for the working folder to make a path with no drive whole.
+    monkeypatch.setattr(os, "getcwd", failing)
+    start = disk.start_folder()
+    assert start.is_absolute()
+    assert start == Path(start.anchor)
+
+
+def test_the_start_folder_is_the_working_folder_then_the_home_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert disk.start_folder() == Path.cwd()
+
+    def gone() -> Path:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+
+    monkeypatch.setattr(Path, "cwd", gone)
+    assert disk.start_folder() == Path.home()

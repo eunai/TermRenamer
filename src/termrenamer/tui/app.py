@@ -11,8 +11,6 @@ Every key goes through the key table in :mod:`termrenamer.tui.keys`.
 from __future__ import annotations
 
 import logging
-import os
-import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -114,18 +112,6 @@ their keys out."""
 _REFUSED_WHILE_UNDOING = frozenset({"undo", "new_batch"})
 """The actions that refuse while an Undo runs: each checks it, and the footer leaves
 their keys out."""
-
-
-def _start_folder() -> Path:
-    """The folder the file and folder dialogs open in: the working folder, or the home
-    folder when the working folder is gone (Apply may have removed it), or the top of
-    the disk when the system cannot say which folder is home."""
-    for answer in (disk.working_folder(), disk.home_folder()):
-        if answer.value is not None:
-            return answer.value
-    # The top of the disk Python runs from: on Windows its drive too, as a path with
-    # no drive would need the working folder to be whole.
-    return Path(Path(sys.executable).anchor or os.sep)
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,11 +385,11 @@ class TermRenamerApp(App[None]):
 
     def action_add_file(self) -> None:
         """Open the file dialog; the picked file is queued, Escape changes nothing."""
-        self.push_screen(FilePicker(_start_folder()), self._source_picked)
+        self.push_screen(FilePicker(disk.start_folder()), self._source_picked)
 
     def action_add_folder(self) -> None:
         """Open the folder dialog; the picked folder is queued, Escape changes nothing."""
-        self.push_screen(FolderPicker(_start_folder()), self._source_picked)
+        self.push_screen(FolderPicker(disk.start_folder()), self._source_picked)
 
     def _source_picked(self, path: Path | None) -> None:
         if path is None or self.stage is not Stage.QUEUE:
