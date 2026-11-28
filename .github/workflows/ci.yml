@@ -1,9 +1,21 @@
 name: CI
 
+# A push to the trunk branch or to a work branch runs the checks, so a ticket branch
+# has a green run before it is merged. A pull request from a work branch of this
+# repository is already checked by that push, so its own run is skipped (one skipped
+# check shows on the pull request); a pull request from any other branch runs the checks.
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "feature/**"
+      - "feat/**"
+      - "fix/**"
+      - "bugfix/**"
+      - "hotfix/**"
+      - "chore/**"
+      - "release/**"
 
 permissions:
   contents: read
@@ -21,6 +33,16 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         # A plain install has no image package; the posters extra adds it.
         posters: [false, true]
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !(startsWith(github.head_ref, 'feature/')
+        || startsWith(github.head_ref, 'feat/')
+        || startsWith(github.head_ref, 'fix/')
+        || startsWith(github.head_ref, 'bugfix/')
+        || startsWith(github.head_ref, 'hotfix/')
+        || startsWith(github.head_ref, 'chore/')
+        || startsWith(github.head_ref, 'release/'))
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out the repository
