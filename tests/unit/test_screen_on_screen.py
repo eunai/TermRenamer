@@ -32,6 +32,7 @@ from termrenamer.tui.app import TermRenamerApp
 from termrenamer.tui.dialogs import ApplyConfirm, FilePicker, FolderPicker, UndoConfirm
 from termrenamer.tui.dialogs.match_picker import ChoiceRow, MatchPicker, PickerTile
 from termrenamer.tui.stage import Stage
+from termrenamer.tui.stages.preview import PreviewStage
 from termrenamer.tui.views import HelpView, LogsView, SettingsView
 from termrenamer.tui.views.settings import Choice
 from termrenamer.tui.widgets.action_button import ActionButton
@@ -225,14 +226,11 @@ def worst_app(tmp_path: Path, tv: TvStandIn, *, show_posters: bool = True) -> Te
 
 
 async def to_last_row(pilot: Pilot[None]) -> None:
-    """Press down until the longest list shown has its last row selected."""
-    lists = [
-        widget
-        for widget in pilot.app.screen.query("*")
-        if isinstance(widget, OptionList) and shown(widget)
-    ]
-    rows = max((widget.option_count for widget in lists), default=0)
-    await press(pilot, *["down"] * rows)
+    """Select the last row of each list shown, as pressing down to it would: the list's
+    own cursor moves, and it scrolls the row into view as it does for a key."""
+    for widget in pilot.app.screen.query("*"):
+        if isinstance(widget, OptionList) and shown(widget) and widget.option_count:
+            widget.highlighted = widget.option_count - 1
     await pilot.pause()
 
 
@@ -263,7 +261,9 @@ async def walk(
         app._source_picked(source)  # noqa: SLF001
     await settle(pilot)
     await look("Queue, last Source selected")
-    await press(pilot, *["up"] * SOURCES)
+    # As pressing up to the first Source: the tree's own cursor moves and scrolls.
+    app.screen.query_one("#source-tree", Tree).cursor_line = 0
+    await pilot.pause()
     await look("Queue, first Source selected")
 
     if show_posters:
@@ -290,7 +290,10 @@ async def walk(
     await settle(pilot)
     assert app.stage is Stage.PREVIEW
 
-    await press(pilot, *["right"] * VIDEOS)
+    # As pressing right 40 times: the action the key is bound to, without the wait.
+    preview = app.screen.query_one(PreviewStage)
+    for _ in range(VIDEOS):
+        preview.action_next_file()
     await look("Preview, the Title of 40 videos on its last file")
     if marked_cell(app) != VIDEOS:
         found["Preview, the Title of 40 videos on its last file"].append("the selected file's mark")
