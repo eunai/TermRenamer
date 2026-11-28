@@ -1,0 +1,73 @@
+"""The screen's guarded disk helper: each function gives an answer or a reason, and no
+error from the disk gets out of it."""
+
+from __future__ import annotations
+
+import errno
+import os
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from termrenamer.tui import disk
+
+# Each function of the helper, the Path method it asks, and a call of it.
+CALLS: dict[str, tuple[str, Callable[[Path], disk.Answer[object]]]] = {
+    "working_folder": ("cwd", lambda _: disk.working_folder()),
+    "home_folder": ("home", lambda _: disk.home_folder()),
+    "is_folder": ("is_dir", disk.is_folder),
+    "is_regular_file": ("is_file", disk.is_regular_file),
+    "expand_user": ("expanduser", disk.expand_user),
+    "list_folder": ("iterdir", disk.list_folder),
+}
+
+ERRORS: dict[str, tuple[BaseException, str]] = {
+    "OSError": (
+        PermissionError(errno.EACCES, os.strerror(errno.EACCES), "Backups"),
+        os.strerror(errno.EACCES),
+    ),
+    "ValueError": (ValueError("embedded null byte"), "embedded null byte"),
+    "RuntimeError": (
+        RuntimeError("Could not determine home directory."),
+        "Could not determine home directory.",
+    ),
+}
+
+
+def test_the_helper_names_each_function_the_test_drives() -> None:
+    assert sorted(CALLS) == sorted(name for name in disk.__all__ if name != "Answer")
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+@pytest.mark.parametrize("function", sorted(CALLS))
+def test_each_function_gives_the_reason_for_each_error(
+    function: str, error: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    method, call = CALLS[function]
+    raised, reason = ERRORS[error]
+
+    def failing(*_: object, **__: object) -> object:
+        raise raised
+
+    monkeypatch.setattr(Path, method, failing)
+    answer = call(tmp_path)
+    assert (answer.value, answer.reason) == (None, reason)
+
+
+def test_the_answers_when_the_disk_answers(tmp_path: Path) -> None:
+    backups = tmp_path / "TV Backups"
+    backups.mkdir()
+    video = backups / "Harbour Lights S01E01.mkv"
+    video.write_bytes(b"x")
+    assert disk.working_folder().value == Path.cwd()
+    assert disk.home_folder().value == Path.home()
+    assert disk.is_folder(backups) == disk.Answer(True)
+    assert disk.is_folder(video) == disk.Answer(False)
+    assert disk.is_regular_file(video) == disk.Answer(True)
+    assert disk.list_folder(backups) == disk.Answer((video,))
+    assert disk.expand_user(Path("~")).value == Path.home()
+    gone = disk.list_folder(backups / "gone")
+    # The system's own words: Windows gives its own text for a missing folder.
+    assert gone.value is None
+    assert gone.reason

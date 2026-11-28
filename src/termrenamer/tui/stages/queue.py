@@ -11,6 +11,7 @@ from textual.containers import Center, Horizontal, Vertical
 from textual.content import Content
 from textual.widgets import Static, Tree
 
+from termrenamer.tui import disk
 from termrenamer.tui.stages.base import StageView
 from termrenamer.tui.widgets.action_button import ActionButton
 from termrenamer.tui.words import folder_text, plural
@@ -146,11 +147,7 @@ class QueueStage(StageView):
         dim = self.app.theme_variables.get("tr-dim", "")
         for source in self._sources:
             label = Text()
-            try:
-                is_folder = source.is_dir()
-            except OSError:
-                is_folder = False
-            if is_folder:
+            if disk.is_folder(source).value:
                 label.append(folder_text(Path(source.name or source)), style="bold")
                 label.append(f"  {source}", style=dim)
             else:
@@ -181,10 +178,7 @@ class QueueStage(StageView):
         source = self.selected_source
         if source is None:
             return ()
-        try:
-            kind = "folder" if source.is_dir() else "file"
-        except OSError:
-            kind = "file"
+        kind = "folder" if disk.is_folder(source).value else "file"
         return (
             Content.from_markup("[$tr-dim]path[/]  [$foreground]$path[/]", path=str(source)),
             Content.from_markup(f"      [$tr-dim]{kind} · queued · nothing looked up yet[/]"),

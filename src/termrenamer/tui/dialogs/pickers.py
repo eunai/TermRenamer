@@ -38,9 +38,9 @@ from textual_fspicker import FileOpen, SelectDirectory
 from textual_fspicker.file_dialog import BaseFileDialog
 from textual_fspicker.parts import CurrentDirectory, DirectoryNavigation
 from textual_fspicker.parts.directory_navigation import DirectoryEntry, DirectoryEntryStyling
-from textual_fspicker.safe_tests import is_dir, is_file
 from textual_fspicker.suggest_path import SuggestPath
 
+from termrenamer.tui import disk
 from termrenamer.tui.words import NO_NUL, NUL, error_reason
 
 
@@ -71,16 +71,17 @@ class _Listing(DirectoryNavigation):
         location = self._location
         styles = self._styles
         entries: list[DirectoryEntry] = []
-        reason: str | None = None
-        try:
-            for entry in location.iterdir():
-                if worker.is_cancelled:
-                    return
-                if is_dir(entry) or (is_file(entry) and self.show_files):
-                    entries.append(DirectoryEntry(location / entry.name, styles))
-        except OSError as exc:  # gone, refused, or the disk failed
-            entries, reason = [], error_reason(exc)
-        self.app.call_from_thread(self._listed, worker, location, entries, reason)
+        listed = disk.list_folder(location)  # gone, refused, or the disk failed
+        for entry in listed.value or ():
+            if worker.is_cancelled:
+                return
+            # As the package does: an entry the disk cannot answer for is no folder,
+            # and is listed as a file.
+            if disk.is_folder(entry).value or (
+                self.show_files and disk.is_regular_file(entry).value is not False
+            ):
+                entries.append(DirectoryEntry(location / entry.name, styles))
+        self.app.call_from_thread(self._listed, worker, location, entries, listed.reason)
 
     def _listed(
         self,
