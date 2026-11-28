@@ -2,25 +2,29 @@
 
 Each hostile name is a Match's name from the Provider and, where the system allows
 it, the name of a folder of backups, of a video in it and of a Destination root. The
-app is driven through every place that shows a path or a name; at each, the text on
-screen holds the name as written, and nothing raises.
+app is driven through every place that shows a path or a name. Each place is read from
+its own widget alone (a footer line, a dialog's current folder, one row) and compared
+whole with the text it should show, the name as written, spaces kept. Nothing raises.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import sys
 from pathlib import Path
 
 import pytest
+from rich.console import Console
+from rich.text import Text
+from textual.content import Content
 from textual.widget import Widget
-from textual.widgets import Input
-from textual_fspicker.parts import CurrentDirectory, DirectoryNavigation
+from textual.widgets import Input, OptionList, RichLog, Tree
 
 from termrenamer.core.models import Candidate
 from termrenamer.tui.app import TermRenamerApp
-from termrenamer.tui.dialogs import ApplyConfirm, FilePicker, FolderPicker, UndoConfirm
+from termrenamer.tui.dialogs import ApplyConfirm, FilePicker, FolderPicker
 from termrenamer.tui.dialogs.match_picker import MatchPicker
 from termrenamer.tui.stage import Stage
 from termrenamer.tui.views import LogsView, SettingsView
@@ -32,7 +36,6 @@ from .screen_driver import (
     make_app,
     pick_in_dialog,
     press,
-    screen_lines,
     settings,
     settle,
     wiring,
@@ -69,28 +72,46 @@ def disk_name(name: str) -> str:
     return name
 
 
-def region_text(app: TermRenamerApp, widget: Widget) -> str:
-    """The characters the screen draws in ``widget``'s region, its lines joined."""
-    region = widget.region
-    lines = screen_lines(app)[region.y : region.bottom]
-    return "\n".join(line[region.x : region.right] for line in lines)
+def text(app: TermRenamerApp, selector: str | type[Widget]) -> str:
+    """The text the place's own widget shows, read from that widget alone: the plain
+    text it renders (so markup read as markup has lost its brackets), unwrapped; an
+    input's value; a tree's rows, a list's rows and a log's entries, one per line."""
+    widget = app.screen.query_one(selector, Widget)  # type: ignore[arg-type]
+    if isinstance(widget, Input):
+        return widget.value
+    if isinstance(widget, Tree):
+        return "\n".join(str(node.label.plain) for node in widget.root.children)
+    if isinstance(widget, OptionList):
+        return "\n".join(row(widget, index) for index in range(widget.option_count))
+    if isinstance(widget, RichLog):
+        # The log wraps each entry at its width, keeping each space: joined, each entry
+        # is whole again, and each starts with its time.
+        joined = "".join(strip.text for strip in widget.lines)
+        return "\n".join(entry.strip() for entry in re.split(LOGGED_AT, joined) if entry)
+    return str(widget.render().plain)  # type: ignore[union-attr]
 
 
-def wrapped_in(expected: str, text: str) -> bool:
-    """Whether ``text`` holds ``expected`` exactly, where a line may have been wrapped
-    anywhere in it: between two characters, or at a space."""
-    gap = r"[ ]*\n[ ]*"
-    pattern = "".join(
-        f"(?: |{gap})" if character == " " else re.escape(character) + f"(?:{gap})?"
-        for character in expected
-    )
-    return re.search(pattern, text) is not None
+LOGGED_AT = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} "
 
 
-def cells(text: str) -> set[str]:
-    """Each piece of each line, split where two or more spaces stand: a table's cells,
-    or a line's text alone."""
-    return {piece for line in text.splitlines() for piece in re.split(r" {2,}", line.strip())}
+def row(listing: OptionList, index: int) -> str:
+    """Row ``index`` of ``listing`` as it renders: a dialog's row is a table."""
+    prompt = listing.get_option_at_index(index).prompt
+    if isinstance(prompt, Content | Text):
+        return prompt.plain
+    console = Console(width=240, file=io.StringIO(), record=True, color_system=None)
+    console.print(prompt)
+    return console.export_text().rstrip("\n")
+
+
+def first_cell(line: str) -> str:
+    """A row's first cell: its text up to two spaces, an icon before it dropped."""
+    return re.split(r" {2,}", line.strip())[0]
+
+
+def entry_name(line: str) -> str:
+    """The name in a file or folder dialog's row: after its icon, before the size."""
+    return first_cell(line).split(" ", 1)[1]
 
 
 @pytest.mark.parametrize("name", HOSTILE)
@@ -118,98 +139,110 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
     app = make_app(wiring(tv=tv, posters=store), loaded, posters=POSTERS_AVAILABLE)
     monkeypatch.chdir(backups)
 
-    seen: dict[str, tuple[str, list[str]]] = {}
-    cut: dict[str, tuple[set[str], list[str]]] = {}
+    shown: dict[str, object] = {}
+    wanted: dict[str, object] = {}
 
-    def text_at(selector: str | type[Widget]) -> str:
-        return region_text(app, app.screen.query_one(selector, Widget))  # type: ignore[arg-type]
+    def check(place: str, seen: object, expected: object) -> None:
+        shown[place], wanted[place] = seen, expected
 
-    def look(place: str, selector: str | type[Widget], *expected: str) -> None:
-        """Keep the text ``selector`` shows; each of ``expected`` must be in it, as
-        written, wrapped or not."""
-        seen[place] = (text_at(selector), list(expected))
-
-    def look_cells(place: str, selector: str | type[Widget], *expected: str) -> None:
-        """Keep the cells ``selector`` shows; each of ``expected`` must be one of them,
-        whole: no more, no less."""
-        cut[place] = (cells(text_at(selector)), list(expected))
+    def line(place: str, selector: str | type[Widget], number: int, expected: str) -> None:
+        lines = text(app, selector).splitlines()
+        check(place, lines[number] if number < len(lines) else None, expected)
 
     async with app.run_test(size=WIDE) as pilot:
         await pick_in_dialog(pilot, "f", backups)
         await settle(pilot)
-        # The row's path is cut at the Queue's width; the footer shows it whole.
-        look("Queue rows", "#source-tree", f"{on_disk}{os.sep}")
-        look("header", "#header-root", shown_root)
-        look("footer at the Queue", "#stage-lines", str(backups))
-        look("message line", "#message", str(backups))
+        sep = os.sep
+        line("Queue, the row", "#source-tree", 0, f"{on_disk}{sep}  {backups}")
+        check("header", text(app, "#header-root"), f"Destination root {shown_root}")
+        line("footer at the Queue, the path", "#stage-lines", 0, f"path  {backups}")
+        check("message line", text(app, "#message"), f"Queued {backups}.")
 
         await press(pilot, "s")
         assert isinstance(app.screen, SettingsView)
-        field = app.screen.query_one("#tv-root", Input)
-        seen["Settings"] = (field.value, [str(root)])
-        look("Settings, the field", "#tv-root", str(root)[-40:])
+        check("Settings, the field", text(app, "#tv-root"), str(root))
         await press(pilot, "escape", "a")
         await settle(pilot)
         assert isinstance(app.screen, FilePicker)
-        listed = {piece.split(" ", 1)[-1] for piece in cells(text_at(DirectoryNavigation))}
-        cut["file dialog, the listing"] = (listed, [video])
-        look("file dialog, the current folder", CurrentDirectory, str(backups))
+        names = [entry_name(entry) for entry in text(app, "#listing").splitlines()]
+        check("file dialog, the row", video in names, True)
+        check("file dialog, the current folder", text(app, "#current-folder"), str(backups))
         await press(pilot, "escape")
-        # The folder dialog opens where the folder of backups is listed.
+        # The folder dialog opens where the folder of backups is listed, then goes in.
         monkeypatch.chdir(tmp_path)
         await press(pilot, "f")
         await settle(pilot)
         assert isinstance(app.screen, FolderPicker)
-        listed = {piece.split(" ", 1)[-1] for piece in cells(text_at(DirectoryNavigation))}
-        cut["folder dialog, the listing"] = (listed, [on_disk])
+        names = [entry_name(entry) for entry in text(app, "#listing").splitlines()]
+        check("folder dialog, the row", on_disk in names, True)
+        listing = app.screen.query_one("#listing", OptionList)
+        listing.highlighted = names.index(on_disk)
+        await press(pilot, "enter")
+        await settle(pilot)
+        check("folder dialog, the current folder", text(app, "#current-folder"), str(backups))
         await press(pilot, "escape")
 
         await press(pilot, "b")
         await settle(pilot)
         assert app.stage is Stage.PREVIEW
-        look_cells("Title list", "#preview-titles", name, video)
-        look_cells("details", "#details-heading", name)
-        look("footer at the Preview", "#stage-lines", str(backups / "Harbour Lights S01E01.mkv"))
+        rows = [first_cell(entry) for entry in text(app, "#preview-titles").splitlines()]
+        check("Title list, the rows", rows, [name, video])
+        line("details", "#details-heading", 0, name)
+        assert app.plan is not None
+        # The footer shows the selected file: the first of the Title.
+        selected = backups / "Harbour Lights S01E01.mkv"
+        (first,) = [entry for entry in app.plan.entries if entry.source == selected]
+        assert first.destination is not None
+        line("footer at the Preview, from", "#stage-lines", 0, f"from  {selected}")
+        line("footer at the Preview, to", "#stage-lines", 1, f"to    {first.destination}")
 
         await press(pilot, "t")
         await settle(pilot)
         assert isinstance(app.screen, MatchPicker)
         assert app.screen.query_one("#picker-tiles").display
-        look_cells("Match picker, the first tile", "#picker-tile-0 .tile-name", name)
-        look_cells("Match picker, the second tile", "#picker-tile-1 .tile-name", f"{name} again")
+        check("Match picker, the first tile", text(app, "#picker-tile-0 .tile-name"), name)
+        check(
+            "Match picker, the second tile", text(app, "#picker-tile-1 .tile-name"), f"{name} again"
+        )
         await press(pilot, "escape", "i", "t")
         await settle(pilot)
         assert isinstance(app.screen, MatchPicker)
         assert app.screen.query_one("#picker-rows").display
-        first, second = f"{name} (2019) (current)", f"{name} again (2020)"
-        look_cells("Match picker, the first row", "#picker-choice-0 .choice-text", first)
-        look_cells("Match picker, the second row", "#picker-choice-1 .choice-text", second)
+        check(
+            "Match picker, the first row",
+            text(app, "#picker-choice-0 .choice-text"),
+            f"{name} (2019) (current)",
+        )
+        check(
+            "Match picker, the second row",
+            text(app, "#picker-choice-1 .choice-text"),
+            f"{name} again (2020)",
+        )
         await press(pilot, "escape")
         await settle(pilot)
 
         await press(pilot, "enter")
         assert isinstance(app.screen, ApplyConfirm)
-        look("Apply confirm", "#confirm-lines", shown_root)
+        line(
+            "Apply confirm",
+            "#confirm-lines",
+            0,
+            f"Rename 2 videos into show folders under {shown_root}.",
+        )
         await press(pilot, "y")
         await settle(pilot)
         assert app.stage is Stage.APPLIED
-        look("Applied lists", "#applied-list", video, f"{backups}{os.sep}")
+        line("Applied, the not-renamed row", "#applied-list", 0, f"{video}  {backups}{sep}")
         await press(pilot, "l")
         assert isinstance(app.screen, LogsView)
-        look("Logs", "#log-lines", str(backups))
-        await press(pilot, "escape", "u")
-        assert isinstance(app.screen, UndoConfirm)
-        await press(pilot, "n")
+        logged = text(app, "#log-lines").splitlines()
+        check("Logs, the queued entry", f"INFO termrenamer.tui: Queued {backups}." in logged, True)
+        skipped = f"INFO termrenamer.tui: skip {backups}{sep}{video}: not recognised"
+        check("Logs, the skipped entry", skipped in logged, True)
+        await press(pilot, "escape")
         running = app.is_running
 
-    missing = {
-        place: [text for text in expected if not wrapped_in(text, shown)]
-        for place, (shown, expected) in seen.items()
-    } | {
-        place: [text for text in expected if text not in pieces]
-        for place, (pieces, expected) in cut.items()
-    }
-    assert {place: lost for place, lost in missing.items() if lost} == {}
+    assert shown == wanted
     assert running
 
 
