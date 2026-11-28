@@ -72,16 +72,21 @@ class _Listing(DirectoryNavigation):
         styles = self._styles
         entries: list[DirectoryEntry] = []
         listed = disk.list_folder(location)  # gone, refused, or the disk failed
-        for entry in listed.value or ():
-            if worker.is_cancelled:
-                return
-            # As the package does: an entry the disk cannot answer for is no folder,
-            # and is listed as a file.
-            if disk.is_folder(entry).value or (
-                self.show_files and disk.is_regular_file(entry).value is not False
-            ):
-                entries.append(DirectoryEntry(location / entry.name, styles))
-        self.app.call_from_thread(self._listed, worker, location, entries, listed.reason)
+        reason = listed.reason
+        try:
+            for entry in listed.value or ():
+                if worker.is_cancelled:
+                    return
+                # As the package does: an entry the disk cannot answer for is no
+                # folder, and is listed as a file.
+                if disk.is_folder(entry).value or (
+                    self.show_files and disk.is_regular_file(entry).value is not False
+                ):
+                    # The package's entry asks the disk again, for its icon.
+                    entries.append(DirectoryEntry(location / entry.name, styles))
+        except OSError as exc:
+            entries, reason = [], error_reason(exc)
+        self.app.call_from_thread(self._listed, worker, location, entries, reason)
 
     def _listed(
         self,

@@ -489,3 +489,39 @@ async def test_a_typed_path_with_a_nul_character_gets_no_suggestion_and_keeps_th
     assert isinstance(dialog, FileOpen)
     assert value == typed
     assert sources == (queued.resolve(),)
+
+
+@pytest.mark.parametrize("key", ["a", "f"])
+async def test_an_entry_the_disk_fails_on_says_why_and_keeps_the_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """The disk fails each time it is asked what one entry of the folder is: the
+    listing is left empty and says why, and the app keeps running."""
+    start = (tmp_path / "Backups").resolve()
+    (start / "Harbour Lights").mkdir(parents=True)
+    (start / "failing disk").mkdir()
+    monkeypatch.chdir(start)
+    looked = {"is_dir": Path.is_dir, "is_file": Path.is_file}
+
+    def failing(method: str):  # type: ignore[no-untyped-def]
+        def asks(path: Path) -> bool:
+            if path.name == "failing disk":
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return looked[method](path)
+
+        return asks
+
+    for method in looked:
+        monkeypatch.setattr(Path, method, failing(method))
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        await press(pilot, key)
+        await wait_for_listing(pilot)
+        text = screen_text(app)
+        for method, real in looked.items():
+            monkeypatch.setattr(Path, method, real)
+        await press(pilot, "escape")
+        running = app.is_running
+
+    assert f"This folder cannot be read: {os.strerror(errno.EIO)}" in text
+    assert running
