@@ -77,14 +77,17 @@ class _Listing(DirectoryNavigation):
             for entry in listed.value or ():
                 if worker.is_cancelled:
                     return
-                # As the package does: an entry the disk cannot answer for is no
-                # folder, and is listed as a file.
-                if disk.is_folder(entry).value or (
-                    self.show_files and disk.is_regular_file(entry).value is not False
-                ):
+                # An entry the disk cannot say is a folder or a file leaves the
+                # listing empty, with the disk's reason.
+                folder = disk.is_folder(entry)
+                file = disk.is_regular_file(entry) if folder.value is False else folder
+                if (why := folder.reason or file.reason) is not None:
+                    entries, reason = [], why
+                    break
+                if folder.value or (self.show_files and file.value):
                     # The package's entry asks the disk again, for its icon.
                     entries.append(DirectoryEntry(location / entry.name, styles))
-        except OSError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             entries, reason = [], error_reason(exc)
         self.app.call_from_thread(self._listed, worker, location, entries, reason)
 

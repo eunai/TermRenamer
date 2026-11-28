@@ -9,13 +9,14 @@ screen holds the name as written, and nothing raises.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
 import pytest
-from textual.pilot import Pilot
 from textual.widget import Widget
 from textual.widgets import Input
+from textual_fspicker.parts import CurrentDirectory, DirectoryNavigation
 
 from termrenamer.core.models import Candidate
 from termrenamer.tui.app import TermRenamerApp
@@ -33,6 +34,7 @@ from .screen_driver import (
     press,
     screen_lines,
     settings,
+    settle,
     wiring,
 )
 
@@ -74,19 +76,21 @@ def region_text(app: TermRenamerApp, widget: Widget) -> str:
     return "\n".join(line[region.x : region.right] for line in lines)
 
 
-def unwrapped(text: str) -> str:
-    """``text`` with no space or line break, so a line wrapped anywhere still holds
-    the name it wraps."""
-    return "".join(text.split())
+def wrapped_in(expected: str, text: str) -> bool:
+    """Whether ``text`` holds ``expected`` exactly, where a line may have been wrapped
+    anywhere in it: between two characters, or at a space."""
+    gap = r"[ ]*\n[ ]*"
+    pattern = "".join(
+        f"(?: |{gap})" if character == " " else re.escape(character) + f"(?:{gap})?"
+        for character in expected
+    )
+    return re.search(pattern, text) is not None
 
 
-async def settle(pilot: Pilot[None]) -> None:
-    app = pilot.app
-    for _ in range(3):
-        await app.workers.wait_for_complete()
-        for screen in app.screen_stack:
-            await screen.workers.wait_for_complete()
-        await pilot.pause()
+def cells(text: str) -> set[str]:
+    """Each piece of each line, split where two or more spaces stand: a table's cells,
+    or a line's text alone."""
+    return {piece for line in text.splitlines() for piece in re.split(r" {2,}", line.strip())}
 
 
 @pytest.mark.parametrize("name", HOSTILE)
@@ -115,14 +119,20 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
     monkeypatch.chdir(backups)
 
     seen: dict[str, tuple[str, list[str]]] = {}
+    cut: dict[str, tuple[set[str], list[str]]] = {}
 
-    def look(place: str, selector: str | None, *expected: str) -> None:
-        """Keep the text ``selector`` shows (the whole screen for ``None``)."""
-        if selector is None:
-            text = "\n".join(screen_lines(app))
-        else:
-            text = region_text(app, app.screen.query_one(selector, Widget))
-        seen[place] = (text, list(expected))
+    def text_at(selector: str | type[Widget]) -> str:
+        return region_text(app, app.screen.query_one(selector, Widget))  # type: ignore[arg-type]
+
+    def look(place: str, selector: str | type[Widget], *expected: str) -> None:
+        """Keep the text ``selector`` shows; each of ``expected`` must be in it, as
+        written, wrapped or not."""
+        seen[place] = (text_at(selector), list(expected))
+
+    def look_cells(place: str, selector: str | type[Widget], *expected: str) -> None:
+        """Keep the cells ``selector`` shows; each of ``expected`` must be one of them,
+        whole: no more, no less."""
+        cut[place] = (cells(text_at(selector)), list(expected))
 
     async with app.run_test(size=WIDE) as pilot:
         await pick_in_dialog(pilot, "f", backups)
@@ -141,30 +151,39 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
         await press(pilot, "escape", "a")
         await settle(pilot)
         assert isinstance(app.screen, FilePicker)
-        look("file dialog", None, video, on_disk)
-        await press(pilot, "escape", "f")
+        listed = {piece.split(" ", 1)[-1] for piece in cells(text_at(DirectoryNavigation))}
+        cut["file dialog, the listing"] = (listed, [video])
+        look("file dialog, the current folder", CurrentDirectory, str(backups))
+        await press(pilot, "escape")
+        # The folder dialog opens where the folder of backups is listed.
+        monkeypatch.chdir(tmp_path)
+        await press(pilot, "f")
         await settle(pilot)
         assert isinstance(app.screen, FolderPicker)
-        look("folder dialog", None, on_disk)
+        listed = {piece.split(" ", 1)[-1] for piece in cells(text_at(DirectoryNavigation))}
+        cut["folder dialog, the listing"] = (listed, [on_disk])
         await press(pilot, "escape")
 
         await press(pilot, "b")
         await settle(pilot)
         assert app.stage is Stage.PREVIEW
-        look("Title list", "#preview-titles", name, video)
-        look("details", "#details-heading", name)
+        look_cells("Title list", "#preview-titles", name, video)
+        look_cells("details", "#details-heading", name)
         look("footer at the Preview", "#stage-lines", str(backups / "Harbour Lights S01E01.mkv"))
 
         await press(pilot, "t")
         await settle(pilot)
         assert isinstance(app.screen, MatchPicker)
         assert app.screen.query_one("#picker-tiles").display
-        look("Match picker, tiles", "#picker-dialog", name, f"{name} again")
+        look_cells("Match picker, the first tile", "#picker-tile-0 .tile-name", name)
+        look_cells("Match picker, the second tile", "#picker-tile-1 .tile-name", f"{name} again")
         await press(pilot, "escape", "i", "t")
         await settle(pilot)
         assert isinstance(app.screen, MatchPicker)
         assert app.screen.query_one("#picker-rows").display
-        look("Match picker, a list", "#picker-dialog", name, f"{name} again")
+        first, second = f"{name} (2019) (current)", f"{name} again (2020)"
+        look_cells("Match picker, the first row", "#picker-choice-0 .choice-text", first)
+        look_cells("Match picker, the second row", "#picker-choice-1 .choice-text", second)
         await press(pilot, "escape")
         await settle(pilot)
 
@@ -184,8 +203,11 @@ async def test_a_hostile_name_shows_as_written_in_every_place(
         running = app.is_running
 
     missing = {
-        place: [text for text in expected if unwrapped(text) not in unwrapped(shown)]
+        place: [text for text in expected if not wrapped_in(text, shown)]
         for place, (shown, expected) in seen.items()
+    } | {
+        place: [text for text in expected if text not in pieces]
+        for place, (pieces, expected) in cut.items()
     }
     assert {place: lost for place, lost in missing.items() if lost} == {}
     assert running

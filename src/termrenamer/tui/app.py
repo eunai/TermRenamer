@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -122,7 +123,9 @@ def _start_folder() -> Path:
     for answer in (disk.working_folder(), disk.home_folder()):
         if answer.value is not None:
             return answer.value
-    return Path(os.sep)
+    # The top of the disk Python runs from: on Windows its drive too, as a path with
+    # no drive would need the working folder to be whole.
+    return Path(Path(sys.executable).anchor or os.sep)
 
 
 @dataclass(frozen=True, slots=True)

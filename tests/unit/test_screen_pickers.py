@@ -491,37 +491,52 @@ async def test_a_typed_path_with_a_nul_character_gets_no_suggestion_and_keeps_th
     assert sources == (queued.resolve(),)
 
 
+FAILURES = {
+    "is_dir raises an input/output error": (
+        "is_dir",
+        OSError(errno.EIO, os.strerror(errno.EIO)),
+        os.strerror(errno.EIO),
+    ),
+    "is_file raises an input/output error": (
+        "is_file",
+        OSError(errno.EIO, os.strerror(errno.EIO)),
+        os.strerror(errno.EIO),
+    ),
+    "stat raises a RuntimeError": ("stat", RuntimeError("the disk is gone"), "the disk is gone"),
+}
+"""How the disk fails on one entry of a folder: the Path method, its error and the
+reason the dialog gives."""
+
+
+@pytest.mark.parametrize("failure", sorted(FAILURES))
 @pytest.mark.parametrize("key", ["a", "f"])
 async def test_an_entry_the_disk_fails_on_says_why_and_keeps_the_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, failure: str
 ) -> None:
-    """The disk fails each time it is asked what one entry of the folder is: the
-    listing is left empty and says why, and the app keeps running."""
+    """The disk fails when asked about one entry of the folder: the listing is left
+    empty and says why, as when the folder cannot be listed, and the app keeps
+    running."""
+    method, error, reason = FAILURES[failure]
     start = (tmp_path / "Backups").resolve()
     (start / "Harbour Lights").mkdir(parents=True)
-    (start / "failing disk").mkdir()
+    (start / "failing disk.mkv").write_bytes(b"x")
     monkeypatch.chdir(start)
-    looked = {"is_dir": Path.is_dir, "is_file": Path.is_file}
+    real = getattr(Path, method)
 
-    def failing(method: str):  # type: ignore[no-untyped-def]
-        def asks(path: Path) -> bool:
-            if path.name == "failing disk":
-                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
-            return looked[method](path)
+    def asks(path: Path, *args: object, **kwargs: object) -> object:
+        if path.name == "failing disk.mkv":
+            raise error
+        return real(path, *args, **kwargs)
 
-        return asks
-
-    for method in looked:
-        monkeypatch.setattr(Path, method, failing(method))
+    monkeypatch.setattr(Path, method, asks)
     app = make_app()
     async with app.run_test(size=WIDE) as pilot:
         await press(pilot, key)
         await wait_for_listing(pilot)
         text = screen_text(app)
-        for method, real in looked.items():
-            monkeypatch.setattr(Path, method, real)
+        monkeypatch.setattr(Path, method, real)
         await press(pilot, "escape")
         running = app.is_running
 
-    assert f"This folder cannot be read: {os.strerror(errno.EIO)}" in text
+    assert f"This folder cannot be read: {reason}" in text
     assert running

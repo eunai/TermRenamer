@@ -33,9 +33,11 @@ from .screen_driver import (
     ImageHost,
     TvStandIn,
     make_app,
+    marked_cell,
     pick_in_dialog,
     press,
     settings,
+    settle,
     until,
     wiring,
 )
@@ -90,6 +92,25 @@ def scroller(widget: Widget) -> Widget | None:
     return None
 
 
+def reachable(app: TermRenamerApp, widget: Widget, container: Widget) -> bool:
+    """Whether scrolling ``container``, itself drawn whole, brings ``widget`` whole into
+    view: along an axis the container does not scroll, the widget lies inside it."""
+    if not wholly_drawn(app, container):
+        return False
+    view, region = container.scrollable_content_region, widget.region
+    if not region.area:
+        return False
+    axes = (
+        (region.x, region.width, view.x, view.width, container.scroll_x, container.max_scroll_x),
+        (region.y, region.height, view.y, view.height, container.scroll_y, container.max_scroll_y),
+    )
+    for start, size, view_start, view_size, scrolled, most in axes:
+        at = start - view_start + round(scrolled)  # where it lies in the scrolled content
+        if not (at >= 0 and at + size <= view_size + round(most)):
+            return False
+    return True
+
+
 def selected_row_in_view(app: TermRenamerApp, widget: Widget) -> bool:
     """Whether a list's selected row is inside the list's shown rows."""
     if isinstance(widget, OptionList):
@@ -106,10 +127,15 @@ def selected_row_in_view(app: TermRenamerApp, widget: Widget) -> bool:
     return top <= line and line + lines <= top + rows
 
 
-def off_screen(app: TermRenamerApp) -> list[str]:
-    """Each control of the top screen that is shown but not on screen, and each list
-    whose selected row is out of view."""
+def off_screen(app: TermRenamerApp, required: tuple[str | tuple[str, ...], ...]) -> list[str]:
+    """Each control of the top screen that is shown but not on screen, each list whose
+    selected row is out of view, and each of ``required`` (a selector, or selectors of
+    which one will do) that is not shown at all."""
     missing = []
+    for need in required:
+        choices = (need,) if isinstance(need, str) else need
+        if not any(shown(widget) for choice in choices for widget in app.screen.query(choice)):
+            missing.append(" or ".join(choices))
     for widget in app.screen.query("*"):
         if not shown(widget):
             continue
@@ -118,7 +144,7 @@ def off_screen(app: TermRenamerApp) -> list[str]:
             if wholly_drawn(app, widget):
                 continue
             container = scroller(widget)
-            if container is None or not wholly_drawn(app, container):
+            if container is None or not reachable(app, widget, container):
                 missing.append(name)
         elif isinstance(widget, (OptionList, Tree)) and (
             not wholly_drawn(app, widget) or not selected_row_in_view(app, widget)
@@ -173,15 +199,6 @@ def worst_app(tmp_path: Path, tv: TvStandIn, *, show_posters: bool = True) -> Te
     return make_app(wiring(tv=tv, posters=store), loaded, posters=POSTERS_AVAILABLE)
 
 
-async def settle(pilot: Pilot[None]) -> None:
-    app = pilot.app
-    for _ in range(3):
-        await app.workers.wait_for_complete()
-        for screen in app.screen_stack:
-            await screen.workers.wait_for_complete()
-        await pilot.pause()
-
-
 async def to_last_row(pilot: Pilot[None]) -> None:
     """Press down until the longest list shown has its last row selected."""
     lists = [
@@ -206,7 +223,7 @@ async def walk(
         await pilot.pause()
         if screen is not None:
             assert isinstance(app.screen, screen), place
-        found[place] = off_screen(app)
+        found[place] = off_screen(app, REQUIRED[place])
 
     for source in sources:
         await pick_in_dialog(pilot, "f", source)
@@ -241,12 +258,20 @@ async def walk(
 
     await press(pilot, *["right"] * VIDEOS)
     await look("Preview, the Title of 40 videos on its last file")
+    if marked_cell(app) != VIDEOS:
+        found["Preview, the Title of 40 videos on its last file"].append("the selected file's mark")
     await press(pilot, "t")
     await settle(pilot)
     await press(pilot, "slash")
     app.screen.query_one("#picker-typed", Input).value = TYPED
     await settle(pilot)
-    await look("Match picker, " + ("tiles" if show_posters else "a list"), MatchPicker)
+    # The tiles need the room the Poster panel needs.
+    width, height = app.size
+    tiles = show_posters and width >= 100 and height >= 35
+    picker = "Match picker as tiles" if tiles else "Match picker as a list"
+    await look(picker, MatchPicker)
+    assert any(shown(tile) for tile in app.screen.query(PickerTile)) is tiles
+    assert any(shown(row) for row in app.screen.query(ChoiceRow)) is not tiles
     while isinstance(app.screen, MatchPicker):
         await press(pilot, "escape")
     await settle(pilot)
@@ -288,3 +313,49 @@ async def test_every_control_is_on_screen(
 
     assert {place: missing for place, missing in found.items() if missing} == {}
     assert len(found) == (14 if show_posters else 6)
+
+
+PREVIEW = ("#preview-titles", "#change-match", "#leave-out", ("#apply", "#apply-under"))
+REQUIRED: dict[str, tuple[str | tuple[str, ...], ...]] = {
+    "Queue, last Source selected": (
+        "#source-tree",
+        "#queue-build",
+        "#queue-clear",
+        "#queue-add-file",
+        "#queue-add-folder",
+    ),
+    "Settings": (
+        "#tv-root",
+        "#film-root",
+        "#folder-rename",
+        "#season-folder",
+        "#name-taken",
+        "#show-posters",
+        "#theme",
+        "#settings-close",
+    ),
+    "Help": ("HelpView VerticalScroll",),
+    "File dialog": ("DirectoryNavigation", "Input", "#select", "#cancel"),
+    "Folder dialog": ("DirectoryNavigation", "#select", "#cancel"),
+    "Plan": ("#plan-titles", "#plan-status ActionButton"),
+    "Preview, the Title of 40 videos on its last file": PREVIEW,
+    "Preview, last row selected": PREVIEW,
+    "Match picker as tiles": (
+        "#picker-tile-0",
+        "#picker-tile-1",
+        "#picker-tile-type",
+        "#picker-typed",
+    ),
+    "Match picker as a list": (
+        "#picker-choice-0",
+        "#picker-choice-1",
+        "#picker-type",
+        "#picker-typed",
+    ),
+    "Apply confirm": ("#confirm-yes", "#confirm-no"),
+    "Applied": ("#undo", "#applied-summary ActionButton.-plain"),
+    "Logs": ("#log-lines",),
+    "Undo confirm": ("#confirm-yes", "#confirm-no"),
+}
+"""What each place must show: each selector matches a widget shown there."""
+REQUIRED["Queue, first Source selected"] = REQUIRED["Queue, last Source selected"]

@@ -380,6 +380,17 @@ async def queue(pilot: Pilot[None], *folders: Path) -> None:
         await pick_in_dialog(pilot, "f", folder)
 
 
+async def settle(pilot: Pilot[None]) -> None:
+    """Let the app and each open screen finish their workers, three times over, so work
+    a finished worker starts is finished too."""
+    app = pilot.app
+    for _ in range(3):
+        await app.workers.wait_for_complete()
+        for screen in app.screen_stack:
+            await screen.workers.wait_for_complete()
+        await pilot.pause()
+
+
 async def build(pilot: Pilot[None]) -> None:
     await press(pilot, "b")
     await pilot.app.workers.wait_for_complete()

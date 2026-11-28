@@ -48,10 +48,14 @@ OS_NAMES = frozenset({"scandir", "listdir", "stat", "lstat", "getcwd"})
 
 
 def disk_calls(source: str) -> list[str]:
-    """Each disk call in ``source``, as ``<line>: <what>``."""
+    """Each disk call in ``source``, as ``<line>: <what>``.
+
+    A name bound to ``os``, ``os.path``, ``shutil``, ``builtins`` or ``io`` by an import
+    or by a plain assignment (``fs = os``) counts as that module."""
     tree = ast.parse(source)
-    os_names: set[str] = set()
+    os_names: set[str] = set()  # names bound to ``os``
     modules: set[str] = set()  # names bound to ``os.path`` or ``shutil``
+    opens: set[str] = set()  # names bound to ``builtins`` or ``io``
     functions: set[str] = set()  # names bound to one of their functions, or to ``open``
     found: list[tuple[int, str]] = []
 
@@ -61,6 +65,8 @@ def disk_calls(source: str) -> list[str]:
                 bound = alias.asname or alias.name.split(".")[0]
                 if alias.name == "os":
                     os_names.add(bound)
+                elif alias.name in {"builtins", "io"}:
+                    opens.add(bound)
                 elif alias.name in {"os.path", "shutil"} or alias.name.startswith("shutil."):
                     if alias.asname:
                         modules.add(alias.asname)
@@ -81,6 +87,17 @@ def disk_calls(source: str) -> list[str]:
                     (modules if alias.name == "path" else functions).add(bound)
                     found.append((node.lineno, f"from {module} import {alias.name}"))
 
+    # A plain assignment of a tracked name binds its target to the same thing.
+    for _ in range(3):
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)):
+                continue
+            if node.value.id == "open":
+                functions.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            for names in (os_names, modules, opens, functions):
+                if node.value.id in names:
+                    names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
@@ -92,7 +109,7 @@ def disk_calls(source: str) -> list[str]:
                 isinstance(func, ast.Attribute)
                 and func.attr == "open"
                 and isinstance(func.value, ast.Name)
-                and func.value.id in {"builtins", "io"}
+                and func.value.id in opens
             ):
                 found.append((node.lineno, f"{func.value.id}.open()"))
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
@@ -145,6 +162,12 @@ def test_the_screen_code_asks_the_disk_only_through_the_helper() -> None:
         ("from os.path import isdir\nisdir('.')", ["1: from os.path import isdir", "2: isdir"]),
         ("import shutil\nshutil.move('a', 'b')", ["1: import shutil", "2: shutil.move"]),
         ("from shutil import rmtree\nrmtree('a')", ["1: from shutil import rmtree", "2: rmtree"]),
+        ("import builtins as b\nb.open('x')", ["2: b.open()"]),
+        ("import io\nio.open('x')", ["2: io.open()"]),
+        ("reader = open\nreader('x')", ["2: reader"]),
+        ("import os\nfs = os\nfs.listdir('.')", ["3: os.listdir"]),
+        ("import shutil\ncopy = shutil\ncopy.move('a', 'b')", ["1: import shutil", "3: copy.move"]),
+        ("from os import path as p\np.isdir('.')", ["1: from os import path", "2: p.isdir"]),
         ("import os\nos.sep", []),
         ("import os\nos.environ.get('X')", []),
         ("Path('a') / 'b'", []),
