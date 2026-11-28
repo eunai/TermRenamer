@@ -77,9 +77,11 @@ def error_line(app: object) -> str:
 
 
 async def settled(pilot: Pilot[None]) -> None:
-    for _ in range(3):
+    """Let the app go idle, then again while any worker (the listing, the suggester)
+    is still at work, so work a finished worker starts is finished too."""
+    await pilot.pause()
+    while any(not worker.is_finished for worker in pilot.app.workers):
         await pilot.app.workers.wait_for_complete()
-        await pilot.app.screen.workers.wait_for_complete()
         await pilot.pause()
 
 
@@ -110,7 +112,10 @@ def typing(text: str, key: str | None) -> Callable[[Pilot[None]], Awaitable[None
         field = pilot.app.screen.query_one(Input)
         field.focus()
         await pilot.pause()
-        await pilot.press(*text)
+        # As typed: the field's value changes, which runs the suggester and clears the
+        # error line, as a key does.
+        field.value = text
+        field.cursor_position = len(text)
         await settled(pilot)
         if key == "enter":
             await press(pilot, "enter")
@@ -247,58 +252,80 @@ def entries() -> list[tuple[str, str, str, Entry]]:
 CASES = entries()
 
 
-@pytest.mark.parametrize("error", sorted(ERRORS))
-@pytest.mark.parametrize(
-    ("key", "point", "method", "entry"),
-    CASES,
-    ids=[f"{key}-{point}-{method}".replace(" ", "_") for key, point, method, _ in CASES],
-)
-async def test_each_way_into_the_dialogs_says_why_and_keeps_the_rest(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    key: str,
-    point: str,
-    method: str,
-    entry: Entry,
-    error: str,
-) -> None:
-    raised, reason = ERRORS[error]
-    folder = backups(tmp_path)
-    monkeypatch.chdir(folder / entry.start)
-    real = getattr(Path, method)
-
-    def failing(path: Path, *args: object, **kwargs: object) -> object:
-        if any("Lock" in str(part) for part in (path, *args)):
-            raise raised
-        return real(path, *args, **kwargs)
-
-    def fail() -> None:
-        monkeypatch.setattr(Path, method, failing)
-
-    app = make_app()
-    async with app.run_test(size=WIDE) as pilot:
-        if entry.from_the_start:
-            fail()
-        await press(pilot, key)
-        await settled(pilot)
-        fail()
-        await entry.act(pilot)
-        await settled(pilot)
-        said, shown, dialog = error_line(app), listed(app), app.screen
-        monkeypatch.setattr(Path, method, real)
-        await press(pilot, "escape")
-        await settled(pilot)
-        running, closed = app.is_running, app.screen
-
-    assert isinstance(dialog, FileOpen if key == "a" else SelectDirectory)
+def problems(key: str, method: str, entry: Entry, reason: str, seen: Seen) -> list[str]:
+    """What is wrong with one case: the dialog closed, the reason not said, a readable
+    entry gone, an unreadable one listed, or the dialog not closing after."""
+    wrong = []
+    if not isinstance(seen.dialog, FileOpen if key == "a" else SelectDirectory):
+        wrong.append(f"the dialog is {type(seen.dialog).__name__}")
     expected = entry.says.format(reason=reason)
-    assert said.endswith(expected), (point, said)
-    if entry.says == ENTRY:
-        assert "Lock" in said.removesuffix(expected)
-    assert [name for name in entry.kept if name not in shown] == []
+    if not seen.said.endswith(expected):
+        wrong.append(f"said {seen.said!r}")
+    elif entry.says == ENTRY and "Lock" not in seen.said.removesuffix(expected):
+        wrong.append(f"named no entry: {seen.said!r}")
+    wrong += [f"{name} not listed" for name in entry.kept if name not in seen.shown]
     if entry.says == ENTRY:
         # ``is_file`` is asked of files only: the folder the disk fails on is listed.
         unreadable = {"Locked tape.mkv"} | (set() if method == "is_file" else {"Locked"})
-        assert unreadable & set(shown) == set()
+        wrong += [f"{name} listed" for name in sorted(unreadable & set(seen.shown))]
+    if not seen.closed:
+        wrong.append("Escape left the dialog open")
+    return wrong
+
+
+@dataclass(frozen=True)
+class Seen:
+    dialog: object
+    said: str
+    shown: list[str]
+    closed: bool
+
+
+@pytest.mark.parametrize("error", sorted(ERRORS))
+@pytest.mark.parametrize("key", ["a", "f"])
+async def test_each_way_into_the_dialogs_says_why_and_keeps_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, error: str
+) -> None:
+    """Each case of this dialog, one after another in one app: each opens the dialog
+    on a folder of its own, meets the error, and closes the dialog."""
+    raised, reason = ERRORS[error]
+    cases = [(point, method, entry) for k, point, method, entry in CASES if k == key]
+    found: dict[str, list[str]] = {}
+    app = make_app()
+    async with app.run_test(size=WIDE) as pilot:
+        for number, (point, method, entry) in enumerate(cases):
+            folder = backups(tmp_path / f"case {number}")
+            monkeypatch.chdir(folder / entry.start)
+            real = getattr(Path, method)
+
+            def failing(
+                path: Path, *args: object, _real: object = real, **kwargs: object
+            ) -> object:
+                if any("Lock" in str(part) for part in (path, *args)):
+                    raise raised
+                return _real(path, *args, **kwargs)  # type: ignore[operator]
+
+            if entry.from_the_start:
+                monkeypatch.setattr(Path, method, failing)
+            await press(pilot, key)
+            await settled(pilot)
+            monkeypatch.setattr(Path, method, failing)
+            await entry.act(pilot)
+            await settled(pilot)
+            dialog = app.screen
+            said = error_line(app) if isinstance(dialog, FileOpen | SelectDirectory) else ""
+            shown = listed(app) if isinstance(dialog, FileOpen | SelectDirectory) else []
+            monkeypatch.setattr(Path, method, real)
+            await press(pilot, "escape")
+            await settled(pilot)
+            closed = not isinstance(app.screen, FileOpen | SelectDirectory)
+            seen = Seen(dialog, said, shown, closed)
+            found[f"{point}, {method}"] = problems(key, method, entry, reason, seen)
+            if not app.is_running:
+                found[f"{point}, {method}"].append("the app ended")
+                break
+        running = app.is_running
+
+    assert {case: wrong for case, wrong in found.items() if wrong} == {}
+    assert len(found) == len(cases)
     assert running
-    assert not isinstance(closed, FileOpen | SelectDirectory)
