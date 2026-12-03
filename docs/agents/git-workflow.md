@@ -110,5 +110,20 @@ Choose the method for each pull request: squash merge by default, a merge commit
   git merge --no-edit -m "chore: merge <integration-branch> into <ticket-branch>" <integration-branch>
   ```
 
-  Then fast-forward the integration branch to it with `git fetch . <ticket-branch>:<integration-branch>`, which moves the integration branch without checking it out. It refuses when the move is not a fast-forward, and while a worktree has the integration branch checked out; unlock and remove such a worktree first. History stays linear.
-- After the fast-forward, remove the ticket's worktree (`git worktree unlock <path>`, then `git worktree remove <path>`) and delete its branch. `git branch -d` refuses here, because it compares the ticket branch with the checked-out trunk branch, not with the integration branch. First prove the branch is contained with `git merge-base --is-ancestor <ticket-branch> <integration-branch>`; only when that succeeds, delete it with `git branch -D <ticket-branch>`.
+  Then land it with land, as a background task, because it waits for CI:
+
+  ```sh
+  ~/.claude/francis-setup/land <integration-branch> <ticket-branch>
+  ```
+
+  land refuses unless the integration branch is an ancestor of the ticket branch. It pushes the ticket branch when the remote lacks its head, waits for the CI on that head, and fast-forwards the integration branch to that head only when that CI is green. Then it pushes the integration branch, deletes the ticket branch on the remote, and waits for the CI on the new integration tip. A run's conclusion counts only after its status is `completed`, and a list of green runs counts only when the same runs stay green for 60 seconds. A workflow whose run GitHub lists more than 60 seconds after the others are green is missed: that risk remains. land refuses a remote whose push URL is not its one fetch URL, so it pushes only where it reads the CI. History stays linear.
+
+  - Exit 0: landed, and the CI on the integration tip is green.
+  - Exit 1: not landed. Its lines say why, such as the failed jobs of a red run; the saved log file that land names holds gh's whole failed-job log (what it shows is not verified), so read it when the printed lines do not show the failing test. When the integration branch on the remote did not move, fix the cause on the ticket branch and land again. When the lines say "unknown, check by hand", a failed push left the remote at a commit land did not push, or the remote could not be read: check the integration branch on the remote by hand before anything else lands.
+  - Exit 3: landed, but the CI on the integration tip is red, still running, has no run, or is green but not settled within the timeout, or the ticket branch on the remote was not deleted; its lines say which. When the CI is not green, land no other ticket on that integration branch until a fix lands green.
+  - Exit 2: land does not know the command line; a `/francis-setup` run with scope Global updates it.
+
+  When `test -x ~/.claude/francis-setup/land` fails, stop and report that this machine lacks land and that a `/francis-setup` run with scope Global installs it.
+
+  The repo's CI must run on a push to every work branch, as a GitHub Actions `on: push` trigger with no branch filter does; without such a run, land refuses. A repo with no CI says so in its own copy of this guide, and fast-forwards by hand in place of land: `git fetch . <ticket-branch>:<integration-branch>` moves the integration branch without checking it out. It refuses when the move is not a fast-forward, and while a worktree has the integration branch checked out; unlock and remove such a worktree first.
+- After the landing, remove the ticket's worktree (`git worktree unlock <path>`, then `git worktree remove <path>`) and delete its branch. `git branch -d` refuses here, because it compares the ticket branch with the checked-out trunk branch, not with the integration branch. First prove the branch is contained with `git merge-base --is-ancestor <ticket-branch> <integration-branch>`; only when that succeeds, delete it with `git branch -D <ticket-branch>`.

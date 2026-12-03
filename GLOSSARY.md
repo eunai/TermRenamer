@@ -84,11 +84,11 @@ _Avoid_: revert, rollback
 ## Agent workflow
 
 **Coordinator**:
-The main agent that owns the session, delegates the work to sub-agents, runs the git steps itself, and edits no repository files beyond a trivial fix, a permission settings change the user approved, or a release script's output.
+The main agent that owns the session, delegates the work to sub-agents, runs the git steps itself, and edits no repository files beyond a trivial fix, a permission settings change the user approved, a release script's output, or the files a `/francis-setup` run writes.
 _Avoid_: orchestrator, manager, lead
 
 **Verdict**:
-Codex's final message in a review, ending in `VERDICT: APPROVED` or `VERDICT: CHANGES REQUESTED`. See [Agent workflow](docs/agents/agent-workflow.md).
+The reviewer's final message in a review, ending in `VERDICT: APPROVED` or `VERDICT: CHANGES REQUESTED`; the reviewer is Codex or the `code-review` skill. See [Agent workflow](docs/agents/agent-workflow.md).
 _Avoid_: result, output, review log
 
 **Work size**:
@@ -108,12 +108,16 @@ The steps a person runs on the repo's local build to check a change that a reade
 _Avoid_: QA list, test plan, browser checklist
 
 **Run report**:
-The message that `agent-inbox run` sends to the session that `--report-to` names when a headless run ends, such as a Codex review: the exit code, the verdict, and the last lines of the output when the run failed. See [Agent workflow](docs/agents/agent-workflow.md).
+The message that `agent-inbox run` sends to the session that `--report-to` names when a headless run ends, such as a Codex review. "Run a review" in [Agent workflow](docs/agents/agent-workflow.md) gives its lines.
 _Avoid_: review notice, wake
 
 **Wait task**:
 The coordinator's background task that runs `agent-inbox wait` and exits when an unread message arrives, such as a run report. See [Agent workflow](docs/agents/agent-workflow.md).
 _Avoid_: inbox watcher, review timer
+
+**Interim policy**:
+The coordinator's policy on a class of review finding, set when the user does not answer, recorded on the spec issue for the user to confirm, and given to the worker as a settled decision. See [Agent workflow](docs/agents/agent-workflow.md).
+_Avoid_: temporary rule, provisional decision, stopgap
 
 **Worker**:
 The Opus agent that changes code, configuration, tooling or tests and runs its own Codex review loop, in a worker pane or in-process. See [Agent workflow](docs/agents/agent-workflow.md).
