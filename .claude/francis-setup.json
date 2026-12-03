@@ -142,6 +142,19 @@
         ]
       }
     },
+    "skill-config": {
+      "version": "3.0.1",
+      "files": [
+        {
+          "path": "docs/agents/issue-tracker.md",
+          "sha256": "f0653fe106dd8ee7b33be27bd7fe3104b40555896cb45f61997aed20467020c3"
+        },
+        {
+          "path": "docs/agents/triage-labels.md",
+          "sha256": "ae512af838c78b8750471c42cd2b20fa32319553e61d84c9a23d171b40ce14aa"
+        }
+      ]
+    },
     "versioning": {
       "version": "3.0.1",
       "files": [
